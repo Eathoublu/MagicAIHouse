@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" font-family="ui-sans-serif, system-ui, 'PingFang SC', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <linearGradient id="bg3" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#081226"/><stop offset="1" stop-color="#140a22"/></linearGradient>
+    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#38bdf8"/><stop offset="1" stop-color="#a78bfa"/></linearGradient>
+  </defs>
+  <rect width="1200" height="440" rx="24" fill="url(#bg3)"/>
+  <text x="48" y="56" fill="#e2e8f0" font-size="24" font-weight="700">Logits → 概率 → 采样</text>
+  <text x="48" y="86" fill="#64748b" font-size="14">先得到词表大小 512 的分数向量，再按 Temperature 缩放并做 Softmax，最后在 Top-K 中采样</text>
+
+  <rect x="48" y="120" width="520" height="270" rx="16" fill="#0b1426" stroke="#1e3a5f"/>
+  <text x="72" y="152" fill="#93c5fd" font-size="14">Top 候选的下一个 Token 概率（示意）</text>
+  <g font-family="ui-monospace, monospace" font-size="13">
+    <text x="72" y="192" fill="#94a3b8">的</text><rect x="150" y="180" width="330" height="14" rx="7" fill="url(#bar)"/><text x="492" y="192" fill="#e2e8f0">0.31</text>
+    <text x="72" y="226" fill="#94a3b8">模型</text><rect x="150" y="214" width="250" height="14" rx="7" fill="url(#bar)"/><text x="492" y="226" fill="#e2e8f0">0.23</text>
+    <text x="72" y="260" fill="#94a3b8">原理</text><rect x="150" y="248" width="180" height="14" rx="7" fill="url(#bar)"/><text x="492" y="260" fill="#e2e8f0">0.17</text>
+    <text x="72" y="294" fill="#94a3b8">学习</text><rect x="150" y="282" width="110" height="14" rx="7" fill="url(#bar)"/><text x="492" y="294" fill="#e2e8f0">0.10</text>
+    <text x="72" y="328" fill="#94a3b8">其他…</text><rect x="150" y="316" width="60" height="14" rx="7" fill="url(#bar)" opacity=".5"/><text x="492" y="328" fill="#e2e8f0">0.19</text>
+  </g>
+
+  <rect x="600" y="120" width="552" height="126" rx="16" fill="#0b1426" stroke="#1e3a5f"/>
+  <text x="624" y="152" fill="#fcd34d" font-size="14">Temperature 控制“尖锐 vs 平坦”</text>
+  <text x="624" y="184" fill="#e2e8f0" font-size="15">T &lt; 1：分布更尖 → 更保守、确定</text>
+  <text x="624" y="212" fill="#e2e8f0" font-size="15">T &gt; 1：分布更平 → 更多样、更容易出错</text>
+  <text x="624" y="234" fill="#64748b" font-size="12">公式：p = softmax(logits / T)</text>
+
+  <rect x="600" y="264" width="552" height="126" rx="16" fill="#0b1426" stroke="#1e3a5f"/>
+  <text x="624" y="296" fill="#f9a8d4" font-size="14">Top-K 采样 + 自回归接龙</text>
+  <text x="624" y="326" fill="#e2e8f0" font-size="15">1. 只在概率最高的 K 个候选里重新归一化并采样</text>
+  <text x="624" y="354" fill="#e2e8f0" font-size="15">2. 采样结果追加到输入序列末尾 → 再做一次前向传播</text>
+  <text x="624" y="376" fill="#64748b" font-size="12">→ 这就是“一个词一个词往外蹦”的生成过程</text>
+</svg>
