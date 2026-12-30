@@ -6,10 +6,14 @@ import { Rng } from '../model/rng';
 import type { EncodedToken, RunResult } from '../model/types';
 import { getPreset, PRESET_ORDER, type FormulaPart, type LayerGraphSpec, type ModelPreset } from '../model/architectures';
 import { computeLayerValues, type NodeValues } from '../model/values';
+import { buildGlossary, type GlossaryEntry } from '../model/enrich';
+import { SAMPLING_STEPS } from '../model/sampling';
+import { ALGOS, getAlgo, type AlgoSpec } from '../model/algos';
 import { Stage3D, type PickEvent } from '../viz/scene';
 import { Overview, type LayerState } from '../viz/overview';
 import { LayerGraph } from '../viz/layerGraph';
-import { matrixStats } from '../viz/colors';
+import { AlgoView } from '../viz/algoView';
+import { matrixStats, divergingCss } from '../viz/colors';
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -19,15 +23,22 @@ function fmtFormulaLine(parts: FormulaPart[]): string {
   return parts
     .map((p) => {
       if (typeof p === 'string') return `<span class="f-text">${esc(p)}</span>`;
+      if (p.weight) {
+        return `<button class="sym-chip weight" data-weight="${esc(p.text)}" title="预训练固定权重：点击查看解释">${esc(p.text)}</button>`;
+      }
+      if (p.sym.startsWith('__')) return `<span class="f-var">${esc(p.text)}</span>`;
       return `<button class="sym-chip" data-sym="${esc(p.sym)}" title="点击高亮 3D 张量 ${esc(p.sym)}">${esc(p.text)}</button>`;
     })
     .join('');
 }
 
+const TAIL_IDS = ['final', 'logits', 'temperature', 'topk', 'softmax', 'sample', 'lookup'] as const;
+
 interface GlobalLayout {
-  layerStart: number[]; // global step index where layer i starts
-  layerCount: number[]; // step count of layer i
-  total: number; // total global steps (2 tokenize+embed + sum layers + 3 final/logits/sample)
+  layerStart: number[];
+  layerCount: number[];
+  total: number; // 2 + layers + 7
+  samplingStart: number;
 }
 
 export function initLab(root: HTMLElement): void {
@@ -37,12 +48,17 @@ export function initLab(root: HTMLElement): void {
   let toySpec: ModelSpec = createDemoSpec({ seed: preset.seed });
   let toyModel: ToyTransformer | null = new ToyTransformer(toySpec);
 
+  let mode: 'model' | 'algo' = 'model';
+  let selectedAlgo: AlgoSpec | null = null;
+  let algoParams: Record<string, number> = {};
+  let algoViewObj: AlgoView | null = null;
+
   let ids: number[] = [];
   let encodedTokens: EncodedToken[] = [];
   let T = 0;
   let toyResult: RunResult | null = null;
-  let cursor = 0; // completed global steps
-  let layout: GlobalLayout = { layerStart: [], layerCount: [], total: 0 };
+  let cursor = 0;
+  let layout: GlobalLayout = { layerStart: [], layerCount: [], total: 0, samplingStart: 0 };
 
   let view: 'overview' | 'layer' = 'overview';
   let layerIndex = 0;
@@ -51,8 +67,13 @@ export function initLab(root: HTMLElement): void {
   let currentValues: Record<string, NodeValues> = {};
   let currentLayerGraphObj: LayerGraph | null = null;
   let layerWorldZ = 0;
+
   let playing = false;
   let playTimer: number | null = null;
+  let autoPlay = false;
+  let autoTimer: number | null = null;
+  let pausedRun = false;
+  let speedMs = 320;
 
   let temperature = 1.0;
   let topK = 8;
@@ -61,50 +82,74 @@ export function initLab(root: HTMLElement): void {
     <div class="lab" id="lab-root">
       <div id="canvas-wrap"></div>
       <button class="fab-toggle" id="btn-toggle-left" title="显示/隐藏控制台">☰</button>
+      <button class="fab-toggle right-toggle" id="btn-toggle-right" title="显示/隐藏详情面板">ℹ️ 详情</button>
 
       <aside class="lab-panel left" id="lab-left">
-        <div class="panel-title">模型</div>
+        <div class="panel-title">选择模型 / 原理算法</div>
         <select id="model-select" class="model-select"></select>
         <div class="model-sub" id="model-sub"></div>
         <div class="model-badges" id="model-badges"></div>
 
-        <div class="section-title">输入文本</div>
-        <textarea id="input-text" spellcheck="false">AI 让 每个 人 都能 理解 大模型 的 原理</textarea>
-        <div class="hint" id="input-hint"></div>
+        <div class="token-zone" id="token-zone">
+          <div class="section-title">输入文本</div>
+          <textarea id="input-text" spellcheck="false">AI 让 每个 人 都能 理解 大模型 的 原理</textarea>
+          <div class="hint" id="input-hint"></div>
 
-        <div class="btn-row">
-          <button class="btn primary" id="btn-run">▶ 运行推理 Prefill</button>
-        </div>
-        <div class="btn-row">
-          <button class="btn" id="btn-next">采样下一个词 →</button>
-          <button class="btn" id="btn-reseed">🎲 换随机参数</button>
-        </div>
-        <div class="btn-row">
-          <button class="btn debug" id="btn-debug">🐞 Debug 单步</button>
-          <button class="btn" id="btn-reset-cursor">⟲ 重置进度</button>
-        </div>
-        <div class="debug-status" id="status-line">—</div>
+          <div class="btn-row">
+            <button class="btn primary" id="btn-run">▶ 运行推理 Prefill</button>
+          </div>
+          <div class="btn-row">
+            <button class="btn" id="btn-next">采样下一个词 →</button>
+            <button class="btn" id="btn-reseed">🎲 换随机参数</button>
+          </div>
+          <div class="btn-row">
+            <button class="btn debug" id="btn-debug">🐞 Debug 单步</button>
+            <button class="btn" id="btn-reset-cursor">⟲ 重置进度</button>
+          </div>
+          <div class="debug-status" id="status-line">—</div>
 
-        <div class="section-title">采样设置</div>
-        <div class="slider-row"><label>Temperature</label><input id="temp" type="range" min="0.1" max="2" step="0.05" value="${temperature}" /><span class="val" id="temp-val">${temperature.toFixed(2)}</span></div>
-        <div class="slider-row"><label>Top-K</label><input id="topk" type="range" min="1" max="30" step="1" value="${topK}" /><span class="val" id="topk-val">${topK}</span></div>
+          <div class="section-title">播放速度 & 采样设置</div>
+          <div class="slider-row"><label>播放速度</label><input id="speed" type="range" min="60" max="1600" step="20" value="${speedMs}" /><span class="val" id="speed-val">${speedMs}ms</span></div>
+          <div class="slider-row"><label>Temperature</label><input id="temp" type="range" min="0.1" max="2" step="0.05" value="${temperature}" /><span class="val" id="temp-val">${temperature.toFixed(2)}</span></div>
+          <div class="slider-row"><label>Top-K</label><input id="topk" type="range" min="1" max="30" step="1" value="${topK}" /><span class="val" id="topk-val">${topK}</span></div>
+        </div>
+        <div class="algo-only-hint" id="algo-only-hint">当前是独立的「原理 / 算法」演示：不涉及 Token 序列，左侧 Token 相关操作已置灰。右侧检视器可调参数并查看公式与意义。</div>
 
         <div class="section-title">模型配置</div>
         <div class="kv-list" id="model-info"></div>
       </aside>
 
       <aside class="lab-panel right" id="lab-right">
+        <button class="drawer-close" id="btn-close-right" title="关闭详情">✕</button>
         <div class="panel-title">检视器 Inspector</div>
         <div id="inspector"></div>
       </aside>
 
       <div class="lab-floating" id="floating-bar">
+        <div class="progress-wrap" id="progress-wrap">
+          <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+          <span class="progress-text" id="progress-text">0 / 0</span>
+        </div>
+        <button class="fab red" id="btn-pause-run" title="暂停自动推理">⏸ 暂停</button>
+        <button class="fab green" id="btn-resume-run" title="继续自动推理">▶ 继续</button>
+        <button class="fab" id="btn-prev-global" title="上一步">⏮ 上一步</button>
+        <button class="fab" id="btn-next-global" title="下一步">下一步 ⏭</button>
         <button class="fab debug-fab" id="btn-debug-fab" title="Debug 单步：执行下一个算子并跳转到正在流转的位置">🐞 Debug 单步</button>
         <button class="fab" id="btn-home" title="回到默认视角">🏠 回到默认视角</button>
         <button class="fab layer-only" id="btn-prev-layer" title="上一层">⬆ 上一层</button>
         <button class="fab layer-only" id="btn-next-layer" title="下一层">⬇ 下一层</button>
       </div>
       <div class="lab-hint" id="lab-hint">拖拽旋转 · 滚轮缩放 · 右键平移 · 点击层进入计算图</div>
+
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal" id="modal">
+          <div class="modal-head">
+            <div class="modal-title" id="modal-title"></div>
+            <button class="modal-close" id="btn-close-modal" title="关闭">✕ 关闭</button>
+          </div>
+          <div class="modal-body" id="modal-body"></div>
+        </div>
+      </div>
     </div>
   `;
 
@@ -120,11 +165,16 @@ export function initLab(root: HTMLElement): void {
   const hintEl = root.querySelector('#input-hint') as HTMLElement;
   const floatingBar = root.querySelector('#floating-bar') as HTMLElement;
   const labHint = root.querySelector('#lab-hint') as HTMLElement;
+  const progressFill = root.querySelector('#progress-fill') as HTMLElement;
+  const progressText = root.querySelector('#progress-text') as HTMLElement;
 
-  modelSelect.innerHTML = PRESET_ORDER.map((id) => {
+  // 分组下拉：模型 + 原理/算法
+  const modelOpts = PRESET_ORDER.map((id) => {
     const p = getPreset(id);
     return `<option value="${id}">${esc(p.name)}</option>`;
   }).join('');
+  const algoOpts = ALGOS.map((a) => `<option value="algo:${a.id}">${esc(a.name)} · ${esc(a.tag)}</option>`).join('');
+  modelSelect.innerHTML = `<optgroup label="🧠 模型架构（完整推理链路）">${modelOpts}</optgroup><optgroup label="📐 原理 / 算法（独立 3D 演示）">${algoOpts}</optgroup>`;
 
   const scene = new Stage3D(canvasWrap, {
     onPick: (ev: PickEvent) => handlePick(ev),
@@ -136,7 +186,7 @@ export function initLab(root: HTMLElement): void {
     labRoot.classList.toggle('left-collapsed', collapsed);
   }
 
-  function stopPlaying(): void {
+  function stopLayerPlaying(): void {
     playing = false;
     if (playTimer !== null) {
       window.clearInterval(playTimer);
@@ -144,10 +194,19 @@ export function initLab(root: HTMLElement): void {
     }
   }
 
+  function stopAutoPlay(keepPausedFlag = true): void {
+    autoPlay = false;
+    if (autoTimer !== null) {
+      window.clearInterval(autoTimer);
+      autoTimer = null;
+    }
+    if (keepPausedFlag) pausedRun = cursor > 0 && cursor < layout.total;
+  }
+
   function computeLayout(): GlobalLayout {
     const layerStart: number[] = [];
     const layerCount: number[] = [];
-    let c = 2; // tokenize + embed
+    let c = 2;
     for (let i = 0; i < preset.dims.nLayers; i++) {
       layerStart.push(c);
       const kind = preset.layerKindAt(i).kind;
@@ -155,7 +214,7 @@ export function initLab(root: HTMLElement): void {
       layerCount.push(g.steps.length);
       c += g.steps.length;
     }
-    return { layerStart, layerCount, total: c + 3 }; // + final, logits, sample
+    return { layerStart, layerCount, total: c + SAMPLING_STEPS.length, samplingStart: c };
   }
 
   function layerOfStep(step: number): { layer: number; local: number } | null {
@@ -164,6 +223,13 @@ export function initLab(root: HTMLElement): void {
       const e = s + layout.layerCount[i];
       if (step >= s && step < e) return { layer: i, local: step - s };
     }
+    return null;
+  }
+
+  function stepStageId(step: number): string | null {
+    if (step === 0) return 'tokenize';
+    if (step === 1) return 'embed';
+    if (step >= layout.samplingStart && step < layout.total) return TAIL_IDS[step - layout.samplingStart];
     return null;
   }
 
@@ -183,10 +249,11 @@ export function initLab(root: HTMLElement): void {
     const ov = new Overview(preset, {
       onSelectLayer: (idx) => openLayer(idx),
       onSelectStage: (stageId) => {
-        if (stageId === 'tokenize') {
-          scene.overviewHome();
-          renderInspector();
-        }
+        const ov2 = scene.getOverview();
+        if (ov2) scene.focusOverviewAt(ov2.stageZ(stageId), stageId);
+        // 点击阶段也同步跳到该阶段对应步骤（近似：置 cursor 为该 stage 的步骤）
+        selectNode(null);
+        renderInspector();
       },
     });
     scene.setOverview(ov);
@@ -208,8 +275,18 @@ export function initLab(root: HTMLElement): void {
   }
 
   function rebuildForModel(): void {
-    stopPlaying();
-    toySpec = createDemoSpec({ seed: preset.seed, dModel: preset.dims.d, nLayers: preset.dims.nLayers, nHeads: preset.dims.nHeads, dMlp: preset.dims.dFF, maxSeq: preset.dims.maxSeq, vocabSize: preset.dims.vocab });
+    stopLayerPlaying();
+    stopAutoPlay(false);
+    pausedRun = false;
+    toySpec = createDemoSpec({
+      seed: preset.seed,
+      dModel: preset.dims.d,
+      nLayers: preset.dims.nLayers,
+      nHeads: preset.dims.nHeads,
+      dMlp: preset.dims.dFF,
+      maxSeq: preset.dims.maxSeq,
+      vocabSize: preset.dims.vocab,
+    });
     toyModel = preset.realCompute ? new ToyTransformer(toySpec) : null;
     tokenizeText();
     layout = computeLayout();
@@ -231,13 +308,13 @@ export function initLab(root: HTMLElement): void {
       ${preset.arch.notes.map((n) => `<div style="color:#64748b">• ${esc(n)}</div>`).join('')}
     `;
     hintEl.textContent = preset.realCompute
-      ? `输入文本 → 分词 → Embedding → ${preset.dims.nLayers} 层 Block → Logits → 采样。最多 ${preset.dims.maxSeq} 个 Token。`
+      ? `输入文本 → 分词 → Embedding → ${preset.dims.nLayers} 层 Block → Final Norm → Logits → Temperature → Top-K → Softmax → Sample → Lookup。最多 ${preset.dims.maxSeq} 个 Token。`
       : `输入文本仅用于确定 Token 数 T=${T}；本预设为架构计算图演示（形状按真实配置，数值为确定性示意，不加载真实权重）。`;
     updateCursorUI();
   }
 
-  function runFullPrefill(showSample = true): void {
-    stopPlaying();
+  function runFullPrefill(): void {
+    stopLayerPlaying();
     tokenizeText();
     layout = computeLayout();
     if (preset.realCompute && toyModel) {
@@ -252,31 +329,26 @@ export function initLab(root: HTMLElement): void {
       toyResult = res;
       const ov = scene.getOverview();
       if (ov) ov.setToyResult(res);
-      cursor = layout.total;
     } else {
       toyResult = null;
-      cursor = layout.total;
     }
-    void showSample;
-    if (view === 'layer') {
-      // 刷新当前层图（T 可能变化）
-      openLayer(layerIndex, false);
+    cursor = layout.total;
+    if (mode === 'model') {
+      if (view === 'layer') openLayer(layerIndex, false);
+      else updateCursorUI();
     }
-    updateCursorUI();
   }
 
   function sampleNextToken(): void {
-    stopPlaying();
+    stopAutoPlay(false);
+    stopLayerPlaying();
     if (preset.realCompute && toyModel && toyResult) {
-      // 追加已采样 token
       ids.push(toyResult.sampledTokenId ?? 0);
       if (ids.length > preset.dims.maxSeq) ids = ids.slice(ids.length - preset.dims.maxSeq);
       encodedTokens = ids.map((id) => ({ id, piece: tokenizer.piece(id), text: tokenizer.piece(id), bytes: [], kind: id < 256 ? 'byte' : 'subword' }));
       layout = computeLayout();
     } else {
-      // 架构演示：追加一个示意 token
       const id = rng.int(preset.dims.vocab);
-      const piece = tokenizer.piece(id);
       ids.push(id);
       if (ids.length > preset.dims.maxSeq) ids = ids.slice(ids.length - preset.dims.maxSeq);
       encodedTokens = ids.map((i) => ({ id: i, piece: tokenizer.piece(i), text: tokenizer.piece(i), bytes: [], kind: 'subword' }));
@@ -284,12 +356,14 @@ export function initLab(root: HTMLElement): void {
     }
     refreshTokenChips();
     runFullPrefill();
+    renderInspector();
   }
 
   // ---------------- layer detail ----------------
 
   function openLayer(idx: number, animate = true): void {
-    stopPlaying();
+    if (mode !== 'model') return;
+    stopLayerPlaying();
     const n = preset.dims.nLayers;
     layerIndex = Math.max(0, Math.min(n - 1, idx));
     const kindInfo = preset.layerKindAt(layerIndex);
@@ -313,7 +387,7 @@ export function initLab(root: HTMLElement): void {
   }
 
   function backToOverview(): void {
-    stopPlaying();
+    stopLayerPlaying();
     view = 'overview';
     selectedNode = null;
     setLeftCollapsed(false);
@@ -347,6 +421,7 @@ export function initLab(root: HTMLElement): void {
     const start = layout.layerStart[layerIndex] ?? 0;
     const count = currentGraph.steps.length;
     cursor = Math.max(0, Math.min(layout.total, start + Math.max(0, Math.min(count, local))));
+    pausedRun = false;
     syncLayerCursor();
     renderInspector();
     updateCursorUI();
@@ -358,7 +433,7 @@ export function initLab(root: HTMLElement): void {
     renderInspector();
   }
 
-  // ---------------- cursor / debug ----------------
+  // ---------------- cursor / debug / autoplay ----------------
 
   function describeStep(stepIdx: number): string {
     if (stepIdx < 0 || stepIdx >= layout.total) return '全部完成';
@@ -370,89 +445,175 @@ export function initLab(root: HTMLElement): void {
       const g = preset.layerGraph(k, Math.max(1, T));
       return `Layer ${inLayer.layer + 1} · 步骤 ${inLayer.local + 1}/${g.steps.length} · ${g.steps[inLayer.local].title}`;
     }
-    const tail = stepIdx - (layout.total - 3);
-    if (tail === 0) return 'Final Norm';
-    if (tail === 1) return 'Logits · Softmax';
-    return 'Sample · 采样下一个词';
+    const i = stepIdx - layout.samplingStart;
+    return `采样阶段 · 步骤 ${i + 1}/${SAMPLING_STEPS.length} · ${SAMPLING_STEPS[i].title}`;
   }
 
   function updateCursorUI(): void {
     const ov = scene.getOverview();
-    if (ov) ov.setLayerStates(layerStates());
-    statusEl.textContent = `时间切片：已完成 ${cursor} / ${layout.total} 步${cursor < layout.total ? ' · 即将执行：' + describeStep(cursor) : ' · 已完成全部步骤'}`;
-    floatingBar.classList.toggle('layer-mode', view === 'layer');
-    labHint.style.display = view === 'layer' ? 'none' : '';
-  }
-
-  /** 跳转到“当前正在流转的数据”的位置（全局时间切片） */
-  function jumpToCursor(): void {
-    const step = cursor;
-    const ov = scene.getOverview();
-    if (step < layout.total) {
-      const inLayer = layerOfStep(step);
-      if (inLayer) {
-        if (view !== 'layer' || layerIndex !== inLayer.layer || !currentGraph) {
-          openLayer(inLayer.layer, true);
-        } else {
-          syncLayerCursor();
-          renderInspector();
-        }
-        updateCursorUI();
-        return;
+    if (ov) {
+      if (mode === 'model') {
+        ov.setLayerStates(layerStates());
+        const sid = cursor < layout.total ? stepStageId(Math.min(cursor, layout.total - 1)) : null;
+        ov.setActiveStage(sid && !sid.startsWith('tokenize') && !sid.startsWith('embed') ? sid : null);
       }
     }
-    // 非层内步骤 → 整模型视角聚焦到对应舞台
-    let stageId = 'sample';
-    if (step === 0) stageId = 'tokenize';
-    else if (step === 1) stageId = 'embed';
-    else if (step === layout.total - 3) stageId = 'final';
-    else if (step === layout.total - 2) stageId = 'logits';
-    else if (step >= layout.total - 1) stageId = 'sample';
+    if (mode === 'model') {
+      statusEl.textContent = `时间切片：已完成 ${cursor} / ${layout.total} 步${cursor < layout.total ? ' · 即将执行：' + describeStep(cursor) : ' · 已完成全部步骤'}`;
+      const pct = layout.total > 0 ? (cursor / layout.total) * 100 : 0;
+      progressFill.style.width = `${pct.toFixed(1)}%`;
+      progressText.textContent = `单次前向进度 ${cursor} / ${layout.total}（${pct.toFixed(0)}%）`;
+    }
+    floatingBar.classList.toggle('layer-mode', view === 'layer' && mode === 'model');
+    labRoot.classList.toggle('algo-mode', mode === 'algo');
+    labRoot.classList.toggle('playing', autoPlay);
+    labHint.style.display = view === 'layer' || mode === 'algo' ? 'none' : '';
+    (root.querySelector('#btn-pause-run') as HTMLElement).style.display = autoPlay ? '' : 'none';
+    (root.querySelector('#btn-resume-run') as HTMLElement).style.display = !autoPlay && pausedRun ? '' : 'none';
+  }
+
+  function jumpToCursor(): void {
+    if (mode !== 'model') return;
+    const step = cursor;
+    const ov = scene.getOverview();
+    const inLayer = step < layout.total ? layerOfStep(step) : null;
+    if (inLayer) {
+      if (view !== 'layer' || layerIndex !== inLayer.layer || !currentGraph) {
+        openLayer(inLayer.layer, true);
+      } else {
+        syncLayerCursor();
+        renderInspector();
+      }
+      updateCursorUI();
+      return;
+    }
+    const sid = stepStageId(Math.min(step, layout.total - 1)) ?? 'lookup';
     if (view === 'layer') {
       view = 'overview';
       setLeftCollapsed(false);
       scene.overviewHome(false);
-      if (currentLayerGraphObj) {
-        const lg = currentLayerGraphObj;
-        currentLayerGraphObj = null;
-        void lg;
-      }
     }
-    const z = ov ? ov.stageZ(stageId) : 0;
-    scene.focusOverviewAt(z);
+    if (ov) scene.focusOverviewAt(ov.stageZ(sid), sid);
     updateCursorUI();
     renderInspector();
   }
 
-  function debugStep(): void {
-    stopPlaying();
-    if (cursor >= layout.total) {
-      cursor = 1; // 从第一步开始重新调试（tokenize 完成，embed 待更新）
-    } else {
-      cursor += 1;
+  function followAutoplayCursor(): void {
+    const step = Math.max(0, Math.min(cursor, layout.total - 1));
+    const inLayer = layerOfStep(step);
+    const ov = scene.getOverview();
+    if (inLayer) {
+      if (view !== 'layer' || layerIndex !== inLayer.layer || !currentGraph) {
+        openLayer(inLayer.layer, true);
+      } else {
+        syncLayerCursor();
+        renderInspector();
+      }
+      return;
     }
+    const sid = stepStageId(step) ?? 'lookup';
+    if (view === 'layer') {
+      view = 'overview';
+      setLeftCollapsed(false);
+      scene.overviewHome(false);
+    }
+    if (ov) scene.focusOverviewAt(ov.stageZ(sid), sid);
+    renderInspector();
+  }
+
+  function startAutoplay(fromStart: boolean): void {
+    if (mode !== 'model') return;
+    stopLayerPlaying();
+    if (autoTimer !== null) window.clearInterval(autoTimer);
+    if (fromStart) cursor = 0;
+    autoPlay = true;
+    pausedRun = false;
+    view = 'overview';
+    selectedNode = null;
+    setLeftCollapsed(false);
+    scene.overviewHome(false);
+    updateCursorUI();
+    renderInspector();
+    const tickFn = () => {
+      if (!autoPlay) return;
+      if (cursor >= layout.total) {
+        stopAutoPlay(false);
+        pausedRun = false;
+        scene.overviewHome();
+        updateCursorUI();
+        renderInspector();
+        return;
+      }
+      cursor += 1;
+      followAutoplayCursor();
+      updateCursorUI();
+      if (cursor >= layout.total) {
+        stopAutoPlay(false);
+        pausedRun = false;
+        scene.overviewHome();
+        updateCursorUI();
+        renderInspector();
+      }
+    };
+    autoTimer = window.setInterval(tickFn, speedMs);
+    window.setTimeout(tickFn, Math.min(120, speedMs));
+  }
+
+  function pauseAutoplay(): void {
+    if (!autoPlay) return;
+    stopAutoPlay(true);
+    updateCursorUI();
+    renderInspector();
+  }
+
+  function resumeAutoplay(): void {
+    if (autoPlay || !pausedRun) return;
+    startAutoplay(false);
+  }
+
+  function debugStep(): void {
+    if (mode !== 'model') return;
+    stopAutoPlay(false);
+    stopLayerPlaying();
+    if (cursor >= layout.total) cursor = 1;
+    else cursor += 1;
+    pausedRun = false;
     jumpToCursor();
   }
 
   function resetCursor(): void {
-    stopPlaying();
+    if (mode !== 'model') return;
+    stopAutoPlay(false);
+    stopLayerPlaying();
     cursor = 0;
+    pausedRun = false;
+    jumpToCursor();
+  }
+
+  function stepGlobal(delta: number): void {
+    if (mode !== 'model') return;
+    stopAutoPlay(false);
+    stopLayerPlaying();
+    cursor = Math.max(0, Math.min(layout.total, cursor + delta));
+    pausedRun = false;
     jumpToCursor();
   }
 
   function stepLocal(delta: number): void {
-    stopPlaying();
     if (view !== 'layer') return;
+    stopLayerPlaying();
+    stopAutoPlay(false);
     setLocalCursor(localDone() + delta);
   }
 
-  function togglePlay(): void {
+  function toggleLayerPlay(): void {
     if (view !== 'layer' || !currentGraph) return;
     if (playing) {
-      stopPlaying();
+      stopLayerPlaying();
       renderInspector();
       return;
     }
+    stopAutoPlay(false);
     const count = currentGraph.steps.length;
     if (localDone() >= count) setLocalCursor(0);
     playing = true;
@@ -460,7 +621,7 @@ export function initLab(root: HTMLElement): void {
     playTimer = window.setInterval(() => {
       const cur = localDone();
       if (cur >= count) {
-        stopPlaying();
+        stopLayerPlaying();
         renderInspector();
         return;
       }
@@ -468,10 +629,163 @@ export function initLab(root: HTMLElement): void {
     }, 950);
   }
 
+  // ---------------- algorithm mode ----------------
+
+  function enterAlgo(algoId: string): void {
+    stopAutoPlay(false);
+    stopLayerPlaying();
+    mode = 'algo';
+    view = 'overview';
+    selectedAlgo = getAlgo(algoId);
+    algoParams = {};
+    for (const p of selectedAlgo.params) algoParams[p.key] = p.default;
+    setLeftCollapsed(false);
+    modelSubEl.textContent = selectedAlgo.description;
+    modelBadgesEl.innerHTML = `<span class="badge arch">📐 独立算法演示（不涉及 Token）</span><span class="badge">${esc(selectedAlgo.tag)}</span>`;
+    modelInfoEl.innerHTML = `
+      <div><b>${esc(selectedAlgo.name)}</b>（${esc(selectedAlgo.en)}）</div>
+      <div>公式：</div>
+      ${selectedAlgo.formulas.map((f) => `<div style="color:#7dd3fc">${esc(f)}</div>`).join('')}
+      <div style="color:#64748b;margin-top:4px">在右侧检视器拖动参数可实时重绘 3D 场景。</div>
+    `;
+    buildAlgoView();
+    renderInspector();
+    updateCursorUI();
+  }
+
+  function buildAlgoView(): void {
+    if (!selectedAlgo) return;
+    if (algoViewObj) {
+      algoViewObj.dispose();
+      algoViewObj = null;
+    }
+    algoViewObj = new AlgoView(selectedAlgo, algoParams);
+    scene.showAlgo(algoViewObj);
+  }
+
+  function exitAlgo(): void {
+    if (algoViewObj) {
+      algoViewObj.dispose();
+      algoViewObj = null;
+    }
+    scene.hideAlgo();
+    mode = 'model';
+    selectedAlgo = null;
+    view = 'overview';
+    setLeftCollapsed(false);
+    scene.overviewHome(false);
+    renderInspector();
+    updateCursorUI();
+  }
+
+  // ---------------- modal / glossary ----------------
+
+  const modalBackdrop = root.querySelector('#modal-backdrop') as HTMLElement;
+  const modalTitle = root.querySelector('#modal-title') as HTMLElement;
+  const modalBody = root.querySelector('#modal-body') as HTMLElement;
+
+  function showModal(titleHtml: string, bodyHtml: string): void {
+    modalTitle.innerHTML = titleHtml;
+    modalBody.innerHTML = bodyHtml;
+    modalBackdrop.classList.add('open');
+  }
+  function closeModal(): void {
+    modalBackdrop.classList.remove('open');
+  }
+  root.querySelector('#btn-close-modal')?.addEventListener('click', closeModal);
+  modalBackdrop.addEventListener('click', (ev) => {
+    if (ev.target === modalBackdrop) closeModal();
+  });
+  window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') closeModal();
+  });
+
+  function openTensorModal(nodeId: string): void {
+    const node = currentGraph?.nodes.find((n) => n.id === nodeId);
+    const vals = currentValues[nodeId];
+    if (!node || !vals) return;
+    const src = vals.full ?? { rows: vals.rows, cols: vals.cols, data: vals.data };
+    const maxR = Math.min(src.rows, 128);
+    const maxC = Math.min(src.cols, 64);
+    let maxAbs = 1e-6;
+    for (let i = 0; i < src.data.length; i++) maxAbs = Math.max(maxAbs, Math.abs(src.data[i]));
+    const roleBadge =
+      node.role === 'input'
+        ? '<span class="badge good">输入张量（动态）</span>'
+        : node.role === 'output'
+          ? '<span class="badge pink">输出张量（动态）</span>'
+          : '<span class="badge arch">动态激活（计算产生）</span>';
+    let table = '<table class="tensor-table"><thead><tr><th>#</th>';
+    for (let c = 0; c < maxC; c++) table += `<th>${c}</th>`;
+    table += '</tr></thead><tbody>';
+    for (let r = 0; r < maxR; r++) {
+      table += `<tr><th>${r}</th>`;
+      for (let c = 0; c < maxC; c++) {
+        const v = src.data[r * src.cols + c] ?? 0;
+        const norm = v / maxAbs;
+        const bg = divergingCss(norm, 0.9);
+        const fg = Math.abs(norm) > 0.55 ? '#04121f' : '#e2e8f0';
+        const txt = Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) < 0.005 ? '0' : v.toFixed(2);
+        table += `<td style="background:${bg};color:${fg}">${txt}</td>`;
+      }
+      table += '</tr>';
+    }
+    table += '</tbody></table>';
+    const truncated = src.rows > maxR || src.cols > maxC;
+    const note = vals.full
+      ? `完整张量：${src.rows} × ${src.cols} = ${src.rows * src.cols} 个元素（真实前向计算数值）`
+      : `大模型预设：展示降采样采样矩阵 ${src.rows} × ${src.cols}（真实形状 [ ${node.shape} ]；数值为确定性示意，不加载真实权重）`;
+    showModal(
+      `<span class="sym-big">${esc(node.symbol)}</span> · ${esc(node.label)} <span class="shape-pill">[ ${esc(node.shape)} ]</span> ${roleBadge}`,
+      `
+      <div class="hint" style="margin-bottom:10px">${note}${truncated ? ` · 仅显示前 ${maxR} 行 × ${maxC} 列` : ''}</div>
+      <div class="tensor-legend"><span style="background:${divergingCss(-0.8, 0.9)};color:#04121f">负值</span><span style="background:${divergingCss(0, 0.9)}">0</span><span style="background:${divergingCss(0.8, 0.9)};color:#04121f">正值</span> · 颜色深浅 = 数值大小（相对 max|v|=${maxAbs.toFixed(2)}）</div>
+      <div class="tensor-scroll">${table}</div>
+      ${node.origin ? `<div class="origin-box"><b>形状来源：</b>${esc(node.origin)}</div>` : ''}
+      `,
+    );
+  }
+
+  function glossaryForPreset(): GlossaryEntry[] {
+    return buildGlossary(preset.dims, Math.max(1, T));
+  }
+
+  function showGlossaryPopup(term?: string): void {
+    const all = glossaryForPreset();
+    let entries = all;
+    if (term) {
+      const t = term.replace(/^weight:/, '');
+      entries = all.filter((e) => e.term === t || e.term.includes(t) || t.includes(e.term.split(' ')[0]));
+      if (entries.length === 0) {
+        // 权重符号归到 W_* 条目
+        const generic = all.find((e) => e.term === 'W_*');
+        entries = generic ? [{ ...generic, name: `${t} · ${generic.name}`, desc: `${t}：${generic.desc}` }] : all;
+      }
+    }
+    const html = entries
+      .map((e) => `<div class="glossary-item"><div class="glossary-term">${esc(e.term)} <span>${esc(e.name)}</span></div><div class="glossary-desc">${esc(e.desc)}</div></div>`)
+      .join('');
+    showModal('📖 符号解释（公式与形状中出现的符号）', `<div class="glossary-list">${html}</div>`);
+  }
+
   // ---------------- events ----------------
 
   modelSelect.addEventListener('change', () => {
-    preset = getPreset(modelSelect.value);
+    const v = modelSelect.value;
+    if (v.startsWith('algo:')) {
+      enterAlgo(v.slice('algo:'.length));
+      return;
+    }
+    if (mode === 'algo') {
+      if (algoViewObj) {
+        algoViewObj.dispose();
+        algoViewObj = null;
+      }
+      selectedAlgo = null;
+      mode = 'model';
+      scene.hideAlgo();
+    }
+    preset = getPreset(v);
     view = 'overview';
     selectedNode = null;
     currentGraph = null;
@@ -481,18 +795,16 @@ export function initLab(root: HTMLElement): void {
     scene.overviewHome(false);
     runFullPrefill();
     renderInspector();
+    updateCursorUI();
   });
 
   root.querySelector('#btn-run')?.addEventListener('click', () => {
-    if (view === 'layer') view = 'overview';
+    if (mode !== 'model') return;
     tokenizeText();
     layout = computeLayout();
     refreshTokenChips();
-    const ov = scene.getOverview();
-    if (ov) ov.setLayerStates(layerStates());
-    runFullPrefill();
-    scene.overviewHome();
-    renderInspector();
+    runFullPrefill(); // 预计算完整前向（包含采样），随后从第 0 步开始自动逐步点亮
+    startAutoplay(true);
   });
 
   root.querySelector('#btn-next')?.addEventListener('click', () => sampleNextToken());
@@ -500,32 +812,43 @@ export function initLab(root: HTMLElement): void {
   root.querySelector('#btn-debug-fab')?.addEventListener('click', () => debugStep());
   root.querySelector('#btn-reset-cursor')?.addEventListener('click', () => resetCursor());
   root.querySelector('#btn-reseed')?.addEventListener('click', () => {
+    if (mode !== 'model') return;
     const newSeed = (Math.floor(Math.random() * 1e9) + 1) >>> 0;
     preset = getPreset(preset.id);
     preset.seed = newSeed;
     if (toyModel) toyModel.reseed(newSeed);
     runFullPrefill();
-    if (view === 'layer') {
-      openLayer(layerIndex, false);
-    } else {
-      scene.overviewHome(false);
-    }
+    if (view === 'layer') openLayer(layerIndex, false);
+    else scene.overviewHome(false);
     renderInspector();
+    updateCursorUI();
   });
 
+  root.querySelector('#btn-pause-run')?.addEventListener('click', () => pauseAutoplay());
+  root.querySelector('#btn-resume-run')?.addEventListener('click', () => resumeAutoplay());
+  root.querySelector('#btn-prev-global')?.addEventListener('click', () => stepGlobal(-1));
+  root.querySelector('#btn-next-global')?.addEventListener('click', () => stepGlobal(1));
   root.querySelector('#btn-home')?.addEventListener('click', () => {
-    if (view === 'layer' && currentLayerGraphObj) {
-      scene.focusLayerCamera(currentLayerGraphObj, layerWorldZ);
-    } else {
-      scene.overviewHome();
+    if (mode === 'algo') {
+      // 重新构建以回到默认相机
+      buildAlgoView();
+      return;
     }
+    if (view === 'layer' && currentLayerGraphObj) scene.focusLayerCamera(currentLayerGraphObj, layerWorldZ);
+    else scene.overviewHome();
   });
   root.querySelector('#btn-prev-layer')?.addEventListener('click', () => switchLayer(-1));
   root.querySelector('#btn-next-layer')?.addEventListener('click', () => switchLayer(1));
-  root.querySelector('#btn-toggle-left')?.addEventListener('click', () => {
-    labRoot.classList.toggle('left-collapsed');
-  });
+  root.querySelector('#btn-toggle-left')?.addEventListener('click', () => labRoot.classList.toggle('left-collapsed'));
+  root.querySelector('#btn-toggle-right')?.addEventListener('click', () => labRoot.classList.toggle('right-open'));
+  root.querySelector('#btn-close-right')?.addEventListener('click', () => labRoot.classList.remove('right-open'));
 
+  const speedEl = root.querySelector('#speed') as HTMLInputElement;
+  const speedVal = root.querySelector('#speed-val') as HTMLElement;
+  speedEl.addEventListener('input', () => {
+    speedMs = parseInt(speedEl.value, 10);
+    speedVal.textContent = `${speedMs}ms`;
+  });
   const tempEl = root.querySelector('#temp') as HTMLInputElement;
   const tempVal = root.querySelector('#temp-val') as HTMLElement;
   tempEl.addEventListener('input', () => {
@@ -540,13 +863,14 @@ export function initLab(root: HTMLElement): void {
   });
 
   function handlePick(ev: PickEvent): void {
+    if (mode !== 'model') return;
     if (ev.kind === 'layer' && ev.layerIndex !== undefined) {
       openLayer(ev.layerIndex, true);
     } else if (ev.kind === 'node' && ev.nodeId) {
       selectNode(ev.nodeId);
     } else if (ev.kind === 'stage' && ev.stageId) {
       const ov = scene.getOverview();
-      if (ov) scene.focusOverviewAt(ov.stageZ(ev.stageId));
+      if (ov) scene.focusOverviewAt(ov.stageZ(ev.stageId), ev.stageId);
       selectNode(null);
       renderInspector();
     }
@@ -555,8 +879,62 @@ export function initLab(root: HTMLElement): void {
   // ---------------- inspector ----------------
 
   function renderInspector(): void {
+    if (mode === 'algo') {
+      renderAlgoInspector();
+      return;
+    }
     if (view === 'layer') renderLayerInspector();
     else renderOverviewInspector();
+  }
+
+  function formulaHtmlPlain(parts: FormulaPart[]): string {
+    return parts
+      .map((p) => {
+        if (typeof p === 'string') return esc(p);
+        if (p.weight) return `<span class="sym-chip weight">${esc(p.text)}</span>`;
+        return `<span class="f-var">${esc(p.text)}</span>`;
+      })
+      .join('');
+  }
+
+  function samplingNumeric(idx: number): string {
+    if (!(preset.realCompute && toyModel && toyResult)) return '';
+    const st = SAMPLING_STEPS[idx].id;
+    const lastLogits = toyModel.logitsOfLast(toyResult);
+    const top = toyResult.topK.slice(0, 6);
+    if (st === 'temperature') {
+      const rows = top.map((t) => `<div class="kv-line"><b>${esc(t.piece)}</b> logit=${lastLogits[t.id].toFixed(2)} → z/T=${(lastLogits[t.id] / temperature).toFixed(2)}</div>`).join('');
+      return `<div class="kv-list">${rows}</div>`;
+    }
+    if (st === 'topk') {
+      return `<div class="kv-list"><div>Top-K = <b>${topK}</b>；保留候选：${top.map((t) => `<b>${esc(t.piece)}</b>`).join(' · ')}</div></div>`;
+    }
+    if (st === 'softmax' || st === 'sample') {
+      const bars = top
+        .map((t) => `<div class="bar-row"><span class="lbl">${esc(t.piece)}</span><span class="bar-track"><span class="bar-fill" style="width:${Math.max(2, (t.prob / (toyResult!.topK[0]?.prob || 1)) * 100).toFixed(1)}%"></span></span><span class="pct">${(t.prob * 100).toFixed(1)}%</span></div>`)
+        .join('');
+      return `<div class="bar-list">${bars}</div>`;
+    }
+    if (st === 'lookup') {
+      return `<div class="kv-list"><div>i* = <b>${toyResult.sampledTokenId ?? '—'}</b> → vocab[i*] = <b>${esc(toyResult.sampledPiece ?? '—')}</b>（接入下一轮输入）</div></div>`;
+    }
+    return '';
+  }
+
+  function renderSamplingPanel(): string {
+    if (cursor < layout.samplingStart || cursor >= layout.total) return '';
+    const idx = cursor - layout.samplingStart;
+    const st = SAMPLING_STEPS[idx];
+    const formulas = st.formula.map((line) => `<div class="formula-line">${formulaHtmlPlain(line)}</div>`).join('');
+    return `
+      <div class="section-title">采样阶段 · 步骤 ${idx + 1}/${SAMPLING_STEPS.length}</div>
+      <div class="step-detail">
+        <div class="step-head"><b>${esc(st.title)}</b> <span class="out-shape">${esc(st.subtitle)}</span></div>
+        <div class="step-desc">${esc(st.description)}</div>
+        <div class="formulas">${formulas}</div>
+        <div class="meaning-box"><b>💡 数学 / 信息论意义：</b>${esc(st.meaning)}</div>
+        ${samplingNumeric(idx)}
+      </div>`;
   }
 
   function renderOverviewInspector(): void {
@@ -568,12 +946,6 @@ export function initLab(root: HTMLElement): void {
         <div class="sampled-box">
           <div class="tok">${esc(toyResult.sampledPiece ?? '—')}</div>
           <div class="sub">采样下一个词 · id=${toyResult.sampledTokenId ?? '—'} · T=${temperature.toFixed(2)} · topK=${topK} · ${toyResult.elapsedMs.toFixed(1)} ms</div>
-        </div>
-        <div class="bar-list">
-          ${toyResult.topK
-            .slice(0, 8)
-            .map((t) => `<div class="bar-row"><span class="lbl">${esc(t.piece)}</span><span class="bar-track"><span class="bar-fill" style="width:${Math.max(2, (t.prob / (toyResult!.topK[0]?.prob || 1)) * 100).toFixed(1)}%"></span></span><span class="pct">${(t.prob * 100).toFixed(1)}%</span></div>`)
-            .join('')}
         </div>`
         : `<div class="kv-list"><div>本预设为架构演示：<b>不加载真实权重</b>，所有张量形状来自官方配置，数值为确定性合成示意。</div><div>切换到 <b>Toy-64</b> 可体验真实前向计算与采样。</div></div>`;
 
@@ -589,8 +961,9 @@ export function initLab(root: HTMLElement): void {
       <div class="kv-list">
         <div>当前时间切片即将执行：<b>${esc(nextDesc)}</b>${activeInLayer ? `（Layer ${activeInLayer.layer + 1}）` : ''}</div>
         <div>已更新步骤：<b>${cursor}</b> · 未更新步骤：<b>${layout.total - cursor}</b></div>
-        <div>点击 3D 场景中的任意 <b>层</b> 可进入层内计算图（垂直机位、公式、形状、动画、残差）。</div>
+        <div>点击 3D 场景中的任意 <b>层</b> 可进入层内计算图；点击下方阶段 slab 可聚焦采样阶段。</div>
       </div>
+      ${renderSamplingPanel()}
       ${sampledBlock}
       <div class="section-title">架构要点</div>
       <div class="kv-list">
@@ -613,7 +986,10 @@ export function initLab(root: HTMLElement): void {
     const local = localDone();
     const count = g.steps.length;
     const activeStep = local < count ? g.steps[local] : null;
+    // 全部完成后仍回显最后一步的公式/意义，便于回看
+    const shownStep = activeStep ?? (count > 0 && local >= count ? g.steps[count - 1] : null);
     const selNode = selectedNode ? g.nodes.find((n) => n.id === selectedNode) : null;
+    const glossary = glossaryForPreset();
 
     const stepList = g.steps
       .map((st, i) => {
@@ -624,30 +1000,38 @@ export function initLab(root: HTMLElement): void {
       })
       .join('');
 
-    const formulas = activeStep
-      ? activeStep.formulas.map((line) => `<div class="formula-line">${fmtFormulaLine(line)}</div>`).join('')
+    const formulas = shownStep
+      ? shownStep.formulas.map((line) => `<div class="formula-line">${fmtFormulaLine(line)}</div>`).join('')
       : `<div class="hint">本层步骤已全部执行完成。点击任意步骤可回看公式与中间张量。</div>`;
 
-    const outputs = activeStep
-      ? activeStep.outputs
+    const outputs = shownStep
+      ? shownStep.outputs
           .map((id) => {
             const n = g.nodes.find((x) => x.id === id);
             return n ? `<button class="sym-chip" data-sym="${esc(n.id)}">${esc(n.symbol)}</button> <span class="out-shape">[ ${esc(n.shape)} ]</span>` : '';
           })
           .join(' · ')
       : '—';
-    const inputs = activeStep
-      ? activeStep.inputs
+    const inputs = shownStep
+      ? shownStep.inputs
           .map((id) => {
             const n = g.nodes.find((x) => x.id === id);
             return n ? `<button class="sym-chip" data-sym="${esc(n.id)}">${esc(n.symbol)}</button> <span class="out-shape">[ ${esc(n.shape)} ]</span>` : '';
           })
           .join(' · ')
       : '—';
+
+    const weightsHtml =
+      shownStep && shownStep.weights && shownStep.weights.length
+        ? `<div class="weights-box"><div class="weights-title">🔒 本步使用的预训练固定权重（金色，推理时不更新）</div>${shownStep.weights
+            .map((w) => `<div class="weight-row"><button class="sym-chip weight" data-weight="${esc(w.symbol)}">${esc(w.symbol)}</button> <b>${esc(w.name)}</b> <span class="out-shape">[ ${esc(w.shape)} ]</span>${w.note ? `<div class="weight-note">${esc(w.note)}</div>` : ''}</div>`)
+            .join('')}</div>`
+        : `<div class="hint">本步没有可学习的预训练权重（纯确定性运算/路由/激活）。</div>`;
 
     let nodeDetail = '';
     if (selNode) {
       const v = currentValues[selNode.id];
+      const roleText = selNode.role === 'input' ? '输入张量（动态）' : selNode.role === 'output' ? '输出张量（动态）' : '动态激活（计算产生）';
       let statsHtml = '';
       if (v) {
         const st = matrixStats(v.data);
@@ -657,21 +1041,23 @@ export function initLab(root: HTMLElement): void {
           <div class="stat-card"><div class="k">max |v|</div><div class="v">${st.maxAbs.toFixed(2)}</div></div>
           <div class="stat-card"><div class="k">min / max</div><div class="v">${st.min.toFixed(2)} / ${st.max.toFixed(2)}</div></div>
         </div>`;
-        if (v.real && v.data.length <= 20000) {
-          const arr = Array.from(v.data.subarray(0, Math.min(8, v.data.length))).map((x) => x.toFixed(2)).join(', ');
-          statsHtml += `<div class="kv-list"><div>展示矩阵前 8 个值：<b>[${arr}]</b>（展示维度 ${v.rows}×${v.cols}）</div></div>`;
-        }
       }
       nodeDetail = `
-        <div class="section-title">选中张量</div>
+        <div class="section-title">选中张量（动态激活）</div>
         <div class="kv-list">
-          <div><b>${esc(selNode.symbol)} · ${esc(selNode.label)}</b></div>
+          <div><b>${esc(selNode.symbol)} · ${esc(selNode.label)}</b> <span class="badge">${roleText}</span></div>
           <div>形状：<b>[ ${esc(selNode.shape)} ]</b></div>
+          <div>形状来源：${esc(selNode.origin ?? '—')}</div>
           ${selNode.formula ? `<div>公式：<code>${esc(selNode.formula)}</code></div>` : ''}
         </div>
         ${statsHtml}
+        <div class="btn-row"><button class="btn small primary" id="btn-open-tensor">🔍 查看全部元素（矩阵弹窗）</button></div>
       `;
     }
+
+    const glossaryHtml = glossary
+      .map((e) => `<div class="glossary-item"><div class="glossary-term">${esc(e.term)} <span>${esc(e.name)}</span></div><div class="glossary-desc">${esc(e.desc)}</div></div>`)
+      .join('');
 
     inspectorEl.innerHTML = `
       <div class="layer-head">
@@ -686,6 +1072,12 @@ export function initLab(root: HTMLElement): void {
         <button class="btn small" id="btn-next-layer-insp" ${layerIndex >= preset.dims.nLayers - 1 ? 'disabled' : ''}>⬇ 下一层</button>
       </div>
       <p class="inspect-desc">${esc(g.description)}</p>
+      <div class="legend-row">
+        <span><i class="sw" style="background:#34d399"></i>输入张量</span>
+        <span><i class="sw" style="background:#38bdf8"></i><i class="sw" style="background:#a78bfa"></i>动态激活</span>
+        <span><i class="sw" style="background:#f472b6"></i>输出张量</span>
+        <span><i class="sw" style="background:#fbbf24"></i>固定权重（训练后不变）</span>
+      </div>
 
       <div class="play-bar">
         <button class="btn small" id="btn-prev-step" ${local <= 0 ? 'disabled' : ''}>⏮ 上一步</button>
@@ -696,53 +1088,136 @@ export function initLab(root: HTMLElement): void {
 
       <ol class="step-list" id="step-list">${stepList}</ol>
 
-      <div class="section-title">当前步骤 · 公式（点击公式里的符号高亮 3D 张量）</div>
+      <div class="section-title">当前步骤 · 公式（符号可点击）</div>
       <div class="step-detail" id="formula-panel">
-        ${activeStep ? `<div class="step-head"><b>${esc(activeStep.title)}</b></div><div class="step-desc">${esc(activeStep.description)}</div>` : `<div class="step-head"><b>本层已完成</b></div>`}
+        ${activeStep ? `<div class="step-head"><b>${esc(activeStep.title)}</b></div><div class="step-desc">${esc(activeStep.description)}</div>` : `<div class="step-head"><b>本层已完成 · 最后一步公式回看</b></div>`}
         <div class="formulas">${formulas}</div>
-        ${activeStep ? `<div class="io-row"><span class="io-tag">输入</span> ${inputs}</div><div class="io-row"><span class="io-tag">输出</span> ${outputs}</div>` : ''}
-        ${activeStep?.residual ? `<div class="residual-note">↗ 残差连接：<b>${esc(activeStep.residual.label)}</b>（从 <button class="sym-chip" data-sym="${esc(activeStep.residual.from)}">${esc(activeStep.residual.from)}</button> 绕过子层直接加到 <button class="sym-chip" data-sym="${esc(activeStep.residual.to)}">${esc(activeStep.residual.to)}</button>）</div>` : ''}
+        ${shownStep ? `<div class="meaning-box"><b>💡 计算意义（数学 / 信息论）：</b>${esc(shownStep.meaning ?? '—')}</div>` : ''}
+        ${shownStep ? `<div class="io-row"><span class="io-tag">输入</span> ${inputs}</div><div class="io-row"><span class="io-tag">输出</span> ${outputs}</div>` : ''}
+        ${shownStep?.residual ? `<div class="residual-note">↗ 残差连接：<b>${esc(shownStep.residual.label)}</b>（从 <button class="sym-chip" data-sym="${esc(shownStep.residual.from)}">${esc(shownStep.residual.from)}</button> 绕过子层直接加到 <button class="sym-chip" data-sym="${esc(shownStep.residual.to)}">${esc(shownStep.residual.to)}</button>）</div>` : ''}
+        ${weightsHtml}
       </div>
       ${nodeDetail}
-      <div class="hint">点击 3D 节点或公式里的符号 → 高亮并查看该张量；调试单步 / 播放可观察数据从输入到输出的逐算子流动。</div>
+      <details class="glossary-details" id="glossary-details">
+        <summary>📖 符号解释（本层公式 / 形状中的符号，共 ${glossary.length} 条）</summary>
+        <div class="glossary-list">${glossaryHtml}</div>
+      </details>
+      <div class="hint">点击 3D 节点或公式里的符号 → 高亮并查看该张量；金色符号 = 预训练固定权重；Debug / 播放可观察逐算子时间切片。</div>
     `;
 
-    // bindings
     inspectorEl.querySelector('#btn-back-overview')?.addEventListener('click', () => backToOverview());
     inspectorEl.querySelector('#btn-prev-layer-insp')?.addEventListener('click', () => switchLayer(-1));
     inspectorEl.querySelector('#btn-next-layer-insp')?.addEventListener('click', () => switchLayer(1));
     inspectorEl.querySelector('#btn-prev-step')?.addEventListener('click', () => stepLocal(-1));
     inspectorEl.querySelector('#btn-next-step')?.addEventListener('click', () => stepLocal(1));
-    inspectorEl.querySelector('#btn-play')?.addEventListener('click', () => togglePlay());
+    inspectorEl.querySelector('#btn-play')?.addEventListener('click', () => toggleLayerPlay());
+    inspectorEl.querySelector('#btn-open-tensor')?.addEventListener('click', () => {
+      if (selectedNode) openTensorModal(selectedNode);
+    });
     inspectorEl.querySelectorAll<HTMLElement>('.step-item').forEach((li) => {
       li.addEventListener('click', () => {
-        stopPlaying();
+        stopLayerPlaying();
         setLocalCursor(parseInt(li.dataset.step ?? '0', 10));
       });
     });
     inspectorEl.querySelectorAll<HTMLElement>('.sym-chip').forEach((chip) => {
       chip.addEventListener('click', () => {
+        const weight = chip.dataset.weight;
+        if (weight) {
+          showGlossaryPopup(weight);
+          return;
+        }
         const sym = chip.dataset.sym;
         if (sym) selectNode(sym === selectedNode ? null : sym);
       });
     });
   }
 
-  // 测试/调试钩子（不影响正常使用）
+  function renderAlgoInspector(): void {
+    if (!selectedAlgo) return;
+    const a = selectedAlgo;
+    const paramsHtml = a.params
+      .map(
+        (p) => `
+        <div class="slider-row">
+          <label>${esc(p.label)}</label>
+          <input type="range" data-algo-param="${esc(p.key)}" min="${p.min}" max="${p.max}" step="${p.step}" value="${algoParams[p.key]}" />
+          <span class="val" data-algo-val="${esc(p.key)}">${Number(algoParams[p.key]).toFixed(p.step < 1 ? 2 : 0)}</span>
+        </div>`,
+      )
+      .join('');
+    const formulas = a.formulas.map((f) => `<div class="formula-line"><span class="f-var">${esc(f)}</span></div>`).join('');
+    const glossary = a.glossary.map((g) => `<div class="glossary-item"><div class="glossary-term">${esc(g.term)}</div><div class="glossary-desc">${esc(g.desc)}</div></div>`).join('');
+    inspectorEl.innerHTML = `
+      <div class="inspect-title">${esc(a.name)}</div>
+      <div class="layer-kind">${esc(a.en)} · ${esc(a.tag)}</div>
+      <p class="inspect-desc">${esc(a.description)}</p>
+      <div class="section-title">公式</div>
+      <div class="step-detail"><div class="formulas">${formulas}</div></div>
+      <div class="meaning-box"><b>💡 数学 / 信息论意义：</b>${esc(a.meaning)}</div>
+      <div class="section-title">参数（拖动实时重绘 3D）</div>
+      <div class="step-detail">${paramsHtml}</div>
+      <details class="glossary-details" open>
+        <summary>📖 符号解释</summary>
+        <div class="glossary-list">${glossary}</div>
+      </details>
+    `;
+    inspectorEl.querySelectorAll<HTMLInputElement>('input[data-algo-param]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const key = inp.dataset.algoParam!;
+        algoParams[key] = parseFloat(inp.value);
+        const valEl = inspectorEl.querySelector(`[data-algo-val="${key}"]`);
+        const p = a.params.find((x) => x.key === key);
+        if (valEl && p) valEl.textContent = algoParams[key].toFixed(p.step < 1 ? 2 : 0);
+        buildAlgoView();
+      });
+    });
+  }
+
+  // 测试/调试钩子
   (window as unknown as { __lab?: unknown }).__lab = {
     openLayer,
     backToOverview,
     debugStep,
     resetCursor,
     switchLayer,
-    getState: () => ({ preset: preset.id, T, cursor, total: layout.total, view, layerIndex, local: localDone(), selectedNode, graphSteps: currentGraph?.steps.length ?? 0 }),
-    getCamera: () => ({ pos: scene.camera.position.toArray(), target: scene.controls.target.toArray() }),
+    enterAlgo,
+    pauseAutoplay,
+    resumeAutoplay,
+    openTensorModal,
     selectNode,
+    jumpToStep: (n: number) => {
+      stopAutoPlay(false);
+      stopLayerPlaying();
+      cursor = Math.max(0, Math.min(layout.total, n));
+      pausedRun = false;
+      jumpToCursor();
+    },
+    getState: () => ({
+      preset: preset.id,
+      mode,
+      algo: selectedAlgo?.id ?? null,
+      T,
+      cursor,
+      total: layout.total,
+      samplingStart: layout.samplingStart,
+      view,
+      layerIndex,
+      local: localDone(),
+      selectedNode,
+      graphSteps: currentGraph?.steps.length ?? 0,
+      autoPlay,
+      pausedRun,
+      progress: layout.total ? cursor / layout.total : 0,
+    }),
+    getCamera: () => ({ pos: scene.camera.position.toArray(), target: scene.controls.target.toArray() }),
   };
 
   // ---------------- boot ----------------
+  if (window.innerWidth <= 900) setLeftCollapsed(true); // 竖屏默认收起左侧控制台
   rebuildForModel();
   runFullPrefill();
   scene.overviewHome(false);
   renderInspector();
+  updateCursorUI();
 }

@@ -2,7 +2,14 @@
 // 每个预设描述：维度、层计划、每层的计算图（节点=张量、步骤=算子、公式、形状）。
 // 只有 Toy 预设做真实前向计算；其余预设展示真实架构的计算图与形状（值为确定性合成示意）。
 
-export type FormulaPart = string | { sym: string; text: string };
+export type FormulaPart = string | { sym: string; text: string; weight?: boolean; glossary?: string };
+
+export interface WeightSpec {
+  symbol: string; // e.g. W_Q
+  name: string;
+  shape: string;
+  note?: string;
+}
 
 export type NodeVisual = 'matrix' | 'attention' | 'bars' | 'text' | 'token';
 
@@ -17,6 +24,10 @@ export interface GraphNodeSpec {
   formula?: string;
   isInput?: boolean;
   isOutput?: boolean;
+  /** 形状来源说明（维度如何推导） */
+  origin?: string;
+  /** 张量角色：输入 / 动态激活 / 输出（权重不在此列，在 step.weights 中标记） */
+  role?: 'input' | 'activation' | 'output';
 }
 
 export interface GraphStepSpec {
@@ -28,6 +39,10 @@ export interface GraphStepSpec {
   inputs: string[];
   outputs: string[];
   residual?: { from: string; to: string; label: string };
+  /** 数学 / 信息论角度的计算意义 */
+  meaning?: string;
+  /** 本步使用的预训练固定权重（与动态激活区分） */
+  weights?: WeightSpec[];
 }
 
 export interface GraphEdgeSpec {
@@ -69,6 +84,17 @@ export interface ModelDims {
   indexNHeads?: number;
   indexHeadDim?: number;
   indexTopK?: number;
+  oLoraRank?: number;
+  oGroups?: number;
+  hcMult?: number;
+  hcSinkhornIters?: number;
+  swigluLimit?: number;
+  engramNHeads?: number;
+  engramHeadDim?: number;
+  engramMaxNgram?: number;
+  slidingWindow?: number;
+  compressRatioHint?: string;
+  kvSourceLayers?: number[];
 }
 
 export interface ArchInfo {
@@ -103,18 +129,21 @@ export interface ModelPreset {
   layerKindAt(layerIndex: number): { kind: string; label: string };
 }
 
-const S = (sym: string, text: string): FormulaPart => ({ sym, text });
+import { enrichLayerGraph } from './enrich';
+import { createDeepSeekV41Preset } from './v41';
+
+export const S = (sym: string, text: string): FormulaPart => ({ sym, text });
 const sym = (id: string) => ({ sym: id });
 
-function capHeat(rows: number, cols: number): [number, number] {
+export function capHeat(rows: number, cols: number): [number, number] {
   return [Math.min(rows, 24), Math.min(cols, 24)];
 }
 
-function fmt(...xs: number[]): string {
+export function fmt(...xs: number[]): string {
   return xs.join(' × ');
 }
 
-function finalizeEdges(steps: GraphStepSpec[]): GraphEdgeSpec[] {
+export function finalizeEdges(steps: GraphStepSpec[]): GraphEdgeSpec[] {
   const edges: GraphEdgeSpec[] = [];
   const seen = new Set<string>();
   for (const st of steps) {
@@ -362,7 +391,7 @@ function buildStandardLayerGraph(dims: ModelDims, opts: StandardLayerOpts, T: nu
     residual: { from: 'X1', to: 'Y', label: '残差 +' },
   });
 
-  return {
+  return enrichLayerGraph({
     templateId,
     title,
     badge: `${opts.norm === 'rmsnorm' ? 'RMSNorm' : 'LayerNorm'} · ${opts.attn === 'gqa' ? 'GQA' : 'MHA'}${opts.rope ? '+RoPE' : ''} · ${opts.mlp === 'swiglu' ? 'SwiGLU' : 'GELU'}`,
@@ -370,7 +399,7 @@ function buildStandardLayerGraph(dims: ModelDims, opts: StandardLayerOpts, T: nu
     nodes,
     steps,
     edges: finalizeEdges(steps),
-  };
+  }, dims, T);
 }
 
 // ---------------------------------------------------------------------------
@@ -658,7 +687,7 @@ function buildDeepSeekLayerGraph(dims: ModelDims, opts: DeepSeekLayerOpts, T: nu
     residual: { from: 'X1', to: 'Y', label: '残差 +' },
   });
 
-  return {
+  return enrichLayerGraph({
     templateId,
     title,
     badge: `MLA${opts.dsa ? '+DSA' : ''} · ${opts.moe ? 'DeepSeekMoE' : 'SwiGLU FFN'} · RMSNorm`,
@@ -666,7 +695,7 @@ function buildDeepSeekLayerGraph(dims: ModelDims, opts: DeepSeekLayerOpts, T: nu
     nodes,
     steps,
     edges: finalizeEdges(steps),
-  };
+  }, dims, T);
 }
 
 // ---------------------------------------------------------------------------
@@ -851,9 +880,10 @@ export const PRESET_FACTORIES: Record<string, () => ModelPreset> = {
   qwen25: createQwen25Preset,
   'deepseek-v3': createDeepSeekV3Preset,
   'deepseek-v32': createDeepSeekV32Preset,
+  'deepseek-v41-flash': createDeepSeekV41Preset,
 };
 
-export const PRESET_ORDER = ['toy', 'gpt2', 'qwen25', 'deepseek-v3', 'deepseek-v32'];
+export const PRESET_ORDER = ['toy', 'gpt2', 'qwen25', 'deepseek-v3', 'deepseek-v32', 'deepseek-v41-flash'];
 
 export function getPreset(id: string): ModelPreset {
   const f = PRESET_FACTORIES[id] ?? PRESET_FACTORIES.toy;

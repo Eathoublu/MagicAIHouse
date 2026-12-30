@@ -12,7 +12,14 @@
   - **Debug 单步**：类似 Prefill/采样按钮，但按算子逐步执行（全局时间切片：已完成 / 即将更新 / 未更新），自动跳转到当前正在流转的层与步骤
   - **相机自由**：拖拽旋转 / 滚轮缩放 / 右键平移不会被回弹；悬浮「回到默认视角」按钮随时复位
   - 采样：Temperature / Top-K，可连续“采样下一个词”演示自回归生成；Toy 模型可一键换随机种子
+- 📐 **原理 / 算法 独立 3D 演示**（下拉框第二组）：RMSNorm、Softmax 与温度、SwiGLU、位置编码、采样（T/K/P）、Dropout 正则化；不涉及 Token，左侧 Token 区自动置灰。
+- 🔍 **张量弹窗**：选中任意张量可弹出完整元素矩阵（色块 + 数值），Toy 为真实计算全量数据。
+- 💡 **计算意义 + 符号表**：每一步公式旁给出数学/信息论解释；公式与形状中的所有符号（d_head、mask、γ…）都有符号表解释；形状来源显示推导公式。
+- 🎨 **固定权重 vs 动态激活**：金色符号 = 预训练固定权重（点击看解释）；蓝紫/绿/粉 = 动态张量（输入/激活/输出）；选中节点有动态环绕高亮。
+- 🎬 **Prefill 逐层逐步点亮**：点击「运行推理 Prefill」自动从第 1 步开始逐算子播放（可调速、红色 ⏸ 暂停/▶ 继续、随时停在某处），并显示单次前向传播总进度条。
+- 📱 **竖屏适配 + 字号调节**：手机竖屏右侧详情改为从右滑出的抽屉，顶栏保留 `by lanyixiao`；桌面顶栏 A−/A+ 可调界面字号并记忆。
 - 📚 **博客 Blog**：Markdown 文章，按「专栏」组织，支持代码高亮、表格、图片与引用样式。
+- 🧩 **新模型 Playbook**：`docs/MODEL_PLAYBOOK.md` —— 三层解耦 + 三条复用路径 + 六步 checklist，低成本平行加入新模型。
 
 ## 测试
 
@@ -34,8 +41,8 @@ npm run typecheck  # TypeScript 检查
 
 ```
 src/
-  model/        前向计算引擎与架构预设（rng / tokenizer / spec / architectures / values / transformer）
-  viz/          three.js 三维渲染（scene / overview / layerGraph / textures / colors）
+  model/        前向引擎 + 架构预设 + 补全（rng / tokenizer / spec / architectures / v41 / enrich / sampling / algos / values / transformer）
+  viz/          three.js 三维渲染（scene / overview / layerGraph / algoView / textures / colors）
   ui/           实验室控制与检视器（lab.ts）、博客（blog.ts）
 tests/          vitest 单元测试（unit.test.ts）+ Playwright 端到端（e2e.py）
   blog/posts/   Markdown 文章（frontmatter: title/date/column/tags/summary）

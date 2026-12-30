@@ -35,6 +35,29 @@ function route(): void {
   }
 }
 
+// 字体大小调节（缩放整体 UI，持久化到 localStorage）
+const FONT_KEY = 'magicaihouse.uiZoom';
+function getZoom(): number {
+  const raw = localStorage.getItem(FONT_KEY);
+  const z = raw ? parseFloat(raw) : 1;
+  return Number.isFinite(z) ? Math.max(0.8, Math.min(1.6, z)) : 1;
+}
+function applyZoom(z: number): void {
+  const zoom = Math.max(0.8, Math.min(1.6, Math.round(z * 100) / 100));
+  document.documentElement.style.setProperty('--ui-zoom', String(zoom));
+  const lbl = document.getElementById('font-size-label');
+  if (lbl) lbl.textContent = `${Math.round(zoom * 100)}%`;
+  try {
+    localStorage.setItem(FONT_KEY, String(zoom));
+  } catch {
+    /* ignore */
+  }
+  window.dispatchEvent(new Event('resize'));
+}
+document.getElementById('btn-font-dec')?.addEventListener('click', () => applyZoom(getZoom() - 0.1));
+document.getElementById('btn-font-inc')?.addEventListener('click', () => applyZoom(getZoom() + 0.1));
+applyZoom(getZoom());
+
 window.addEventListener('hashchange', route);
 if (!location.hash) location.hash = '#/lab';
 route();

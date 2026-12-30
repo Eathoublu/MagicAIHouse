@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { Overview } from './overview';
 import type { LayerGraph } from './layerGraph';
+import type { AlgoView } from './algoView';
 
 export interface PickEvent {
   kind: 'layer' | 'stage' | 'node';
@@ -31,7 +32,8 @@ export class Stage3D {
   private container: HTMLElement;
   private overview: Overview | null = null;
   private layerGraph: LayerGraph | null = null;
-  private mode: 'overview' | 'layer' = 'overview';
+  private mode: 'overview' | 'layer' | 'algo' = 'overview';
+  private algoView: AlgoView | null = null;
   private callbacks: SceneCallbacks;
   private tween: Tween | null = null;
   private clock = new THREE.Clock();
@@ -89,8 +91,43 @@ export class Stage3D {
     this.animate();
   }
 
-  getMode(): 'overview' | 'layer' {
+  getMode(): 'overview' | 'layer' | 'algo' {
     return this.mode;
+  }
+
+  /** 显示独立算法 3D 场景（正对机位，隐藏模型总览） */
+  showAlgo(view: AlgoView): void {
+    this.hideAlgo();
+    this.algoView = view;
+    view.group.position.set(0, 0.4, 0);
+    this.scene.add(view.group);
+    if (this.overview) this.overview.group.visible = false;
+    if (this.layerGraph) this.layerGraph.group.visible = false;
+    this.mode = 'algo';
+    const w = this.container.clientWidth || 1200;
+    const h = this.container.clientHeight || 800;
+    const aspect = w / h;
+    const rightPx = 360;
+    const leftPx = w > 900 ? 340 : 0;
+    const visibleFraction = Math.max(0.4, (w - rightPx - leftPx) / w);
+    const halfH = Math.tan((45 * Math.PI) / 360);
+    const dist = Math.max((view.bounds.width * 1.08) / visibleFraction / (2 * halfH * aspect), (view.bounds.height * 1.12) / (2 * halfH)) + 4;
+    // 让图形中心落在左右面板之间的可见区中心
+    const centerShift = ((rightPx - leftPx) / 2 / w) * (2 * dist * halfH * aspect) * 0.9;
+    const lookX = -centerShift;
+    this.tweenTo(new THREE.Vector3(lookX, 2.5, dist), new THREE.Vector3(lookX, 0.6, 0), 0.9);
+  }
+
+  hideAlgo(): void {
+    if (this.algoView) {
+      this.scene.remove(this.algoView.group);
+      this.algoView.dispose();
+      this.algoView = null;
+    }
+    if (this.mode === 'algo') {
+      this.mode = 'overview';
+      if (this.overview) this.overview.group.visible = true;
+    }
   }
 
   setOverview(overview: Overview): void {
@@ -99,6 +136,7 @@ export class Stage3D {
       this.overview.dispose();
     }
     this.overview = overview;
+    this.hideAlgo();
     this.scene.add(overview.group);
     if (this.layerGraph) {
       this.scene.remove(this.layerGraph.group);
@@ -152,7 +190,11 @@ export class Stage3D {
 
   /** 返回整模型视角（默认机位） */
   overviewHome(animate = true): void {
-    if (this.overview) this.overview.group.visible = true;
+    this.hideAlgo();
+    if (this.overview) {
+      this.overview.group.visible = true;
+      this.overview.setFocusStage(null);
+    }
     if (this.layerGraph) this.layerGraph.group.visible = false;
     this.mode = 'overview';
     const ov = this.overview;
@@ -173,12 +215,15 @@ export class Stage3D {
   }
 
   /** 整模型视角下聚焦某个阶段/层（不进入层详情） */
-  focusOverviewAt(z: number): void {
-    if (this.overview) this.overview.group.visible = true;
+  focusOverviewAt(z: number, stageId?: string): void {
+    if (this.overview) {
+      this.overview.group.visible = true;
+      this.overview.setFocusStage(stageId ?? null);
+    }
     if (this.layerGraph) this.layerGraph.group.visible = false;
     this.mode = 'overview';
     this.fog.density = 0.006;
-    this.tweenTo(new THREE.Vector3(0, 4.5, z + 26), new THREE.Vector3(0, 0, z), 0.8);
+    this.tweenTo(new THREE.Vector3(0, 3, z + 30), new THREE.Vector3(0, 0, z), 0.8);
   }
 
   /** 在层之间“从上空飞跃”：保持垂直/正对机位，平滑移动 */

@@ -8,6 +8,8 @@ export interface NodeValues {
   data: Float32Array;
   maxAbs: number;
   real: boolean;
+  /** 完整张量（Toy 真实计算时保留，用于「查看全部元素」弹窗；大模型预设仅保留展示采样矩阵） */
+  full?: { rows: number; cols: number; data: Float32Array };
 }
 
 function hashStr(s: string): number {
@@ -46,6 +48,26 @@ function maxAbsOf(data: Float32Array): number {
 }
 
 /** 把 [T, T]（例如注意力矩阵）重采样到 [rows, cols] */
+export function resampleMatrix(data: Float32Array, srcRows: number, srcCols: number, rows: number, cols: number): Float32Array {
+  const out = new Float32Array(rows * cols);
+  for (let r = 0; r < rows; r++) {
+    const sr = Math.min(srcRows - 1, Math.floor((r * srcRows) / rows));
+    for (let c = 0; c < cols; c++) {
+      const sc = Math.min(srcCols - 1, Math.floor((c * srcCols) / cols));
+      out[r * cols + c] = data[sr * srcCols + sc];
+    }
+  }
+  return out;
+}
+
+function transposeTD(data: Float32Array, T: number, D: number): Float32Array {
+  const out = new Float32Array(D * T);
+  for (let t = 0; t < T; t++) {
+    for (let j = 0; j < D; j++) out[j * T + t] = data[t * D + j];
+  }
+  return out;
+}
+
 function resampleTT(data: Float32Array, T: number, rows: number, cols: number): Float32Array {
   const out = new Float32Array(rows * cols);
   for (let r = 0; r < rows; r++) {
@@ -66,38 +88,42 @@ function meanAttention(weights: Float32Array, H: number, T: number): Float32Arra
   return out;
 }
 
-function realNodeData(node: GraphNodeSpec, trace: LayerTrace, T: number, d: number, dMlp: number, H: number): Float32Array | null {
-  const [rows, cols] = node.heat;
-  const td = (arr: Float32Array | undefined, dim: number) => (arr ? resampleTD(arr, T, dim, rows, cols) : null);
+function realNodeFull(node: GraphNodeSpec, trace: LayerTrace, T: number, d: number, dMlp: number, H: number): { rows: number; cols: number; data: Float32Array } | null {
+  const fullTD = (arr: Float32Array | undefined, dim: number) => (arr ? transposeTD(arr, T, dim) : null);
+  const pick = (arr: Float32Array | undefined, dim: number) => {
+    if (!arr) return null;
+    return { rows: dim, cols: T, data: arr };
+  };
+  void fullTD;
   switch (node.id) {
     case 'X':
-      return td(trace.input, d);
+      return pick(trace.input, d);
     case 'H1':
-      return td(trace.norm1, d);
+      return pick(trace.norm1, d);
     case 'Q':
-      return td(trace.q, d);
+      return pick(trace.q, d);
     case 'K':
-      return td(trace.k, d);
+      return pick(trace.k, d);
     case 'V':
-      return td(trace.v, d);
+      return pick(trace.v, d);
     case 'A':
-      return trace.attnWeights ? resampleTT(meanAttention(trace.attnWeights, H, T), T, rows, cols) : null;
+      return trace.attnWeights ? { rows: T, cols: T, data: meanAttention(trace.attnWeights, H, T) } : null;
     case 'Oin':
-      return td(trace.attnPreOut, d);
+      return pick(trace.attnPreOut, d);
     case 'AO':
-      return td(trace.attnOut, d);
+      return pick(trace.attnOut, d);
     case 'X1':
-      return td(trace.afterAttn, d);
+      return pick(trace.afterAttn, d);
     case 'H2':
-      return td(trace.norm2, d);
+      return pick(trace.norm2, d);
     case 'U':
-      return td(trace.mlpPre, dMlp);
+      return pick(trace.mlpPre, dMlp);
     case 'Ua':
-      return td(trace.mlpHidden, dMlp);
+      return pick(trace.mlpHidden, dMlp);
     case 'M':
-      return td(trace.mlpOut, d);
+      return pick(trace.mlpOut, d);
     case 'Y':
-      return td(trace.output, d);
+      return pick(trace.output, d);
     default:
       return null;
   }
@@ -151,15 +177,33 @@ export function computeLayerValues(
   for (const node of graph.nodes) {
     let data: Float32Array | null = null;
     let real = false;
+    let full: { rows: number; cols: number; data: Float32Array } | undefined;
     if (preset.realCompute && trace) {
-      data = realNodeData(node, trace, T, dims.d, dims.dFF, H);
-      real = data !== null;
+      const f = realNodeFull(node, trace, T, dims.d, dims.dFF, H);
+      if (f) {
+        real = true;
+        // f.data 为 [T × D] 行主序（或注意力 [T×T]）；转换为 [rows=特征维 × cols=T]
+        let transposed: Float32Array;
+        let fullRows: number;
+        let fullCols: number;
+        if (node.id === 'A') {
+          transposed = f.data;
+          fullRows = T;
+          fullCols = T;
+        } else {
+          transposed = transposeTD(f.data, T, f.rows);
+          fullRows = f.rows;
+          fullCols = T;
+        }
+        full = { rows: fullRows, cols: fullCols, data: transposed };
+        data = resampleMatrix(transposed, fullRows, fullCols, node.heat[0], node.heat[1]);
+      }
     }
     if (!data) {
       const seed = (preset.seed * 2654435761) ^ (layerIndex * 40503 + 17);
       data = syntheticNodeData(node, seed);
     }
-    out[node.id] = { rows: node.heat[0], cols: node.heat[1], data, maxAbs: maxAbsOf(data), real };
+    out[node.id] = { rows: node.heat[0], cols: node.heat[1], data, maxAbs: maxAbsOf(data), real, full };
   }
   return out;
 }

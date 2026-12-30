@@ -5,6 +5,9 @@ import { ToyTransformer, sampleNext, softmax, topKFromProbs } from '../src/model
 import { Rng } from '../src/model/rng';
 import { PRESET_ORDER, getPreset } from '../src/model/architectures';
 import { computeLayerValues, resampleTD } from '../src/model/values';
+import { buildGlossary } from '../src/model/enrich';
+import { SAMPLING_STEPS } from '../src/model/sampling';
+import { ALGOS, getAlgo } from '../src/model/algos';
 
 describe('tokenizer', () => {
   const tk = createTokenizer();
@@ -117,8 +120,91 @@ describe('toy transformer forward pass', () => {
 });
 
 describe('model presets & layer graphs', () => {
-  it('exposes 5 presets in order', () => {
-    expect(PRESET_ORDER).toEqual(['toy', 'gpt2', 'qwen25', 'deepseek-v3', 'deepseek-v32']);
+  it('exposes 6 presets in order', () => {
+    expect(PRESET_ORDER).toEqual(['toy', 'gpt2', 'qwen25', 'deepseek-v3', 'deepseek-v32', 'deepseek-v41-flash']);
+  });
+
+  it('deepseek-v41-flash preset matches released config', () => {
+    const p = getPreset('deepseek-v41-flash');
+    const d = p.dims;
+    expect([d.nLayers, d.d, d.nHeads, d.nKvHeads, d.dHead, d.qLoraRank, d.oLoraRank, d.oGroups, d.nRoutedExperts, d.topKExperts, d.moeInter, d.indexTopK, d.hcMult, d.engramNHeads]).toEqual([40, 5120, 64, 1, 512, 1280, 1024, 8, 384, 6, 2304, 512, 4, 8]);
+    expect(p.layerPlan.reduce((a, x) => a + x.count, 0)).toBe(40);
+    expect(p.layerKindAt(1).kind).toBe('moe_engram');
+    expect(p.layerKindAt(14).kind).toBe('moe_engram');
+    expect(p.layerKindAt(0).kind).toBe('moe');
+    const gEngram = p.layerGraph('moe_engram', 10);
+    expect(gEngram.steps.some((s) => s.id === 'engram')).toBe(true);
+    expect(gEngram.steps.some((s) => s.id === 'hc_mix')).toBe(true);
+    expect(gEngram.steps.some((s) => s.id === 'lightning_indexer')).toBe(true);
+    expect(gEngram.nodes.find((n) => n.id === 'Ckv')?.shape).toBe('10 × 512');
+    expect(gEngram.nodes.find((n) => n.id === 'R')?.shape).toBe('10 × 384');
+  });
+
+  it('every graph step has meaning + weights metadata, every node has origin + role', () => {
+    for (const id of PRESET_ORDER) {
+      const preset = getPreset(id);
+      const kinds = new Set<string>();
+      for (let i = 0; i < preset.dims.nLayers; i++) kinds.add(preset.layerKindAt(i).kind);
+      for (const kind of kinds) {
+        const g = preset.layerGraph(kind, 8);
+        for (const n of g.nodes) {
+          expect(n.origin && n.origin.length).toBeGreaterThan(4);
+          expect(['input', 'activation', 'output']).toContain(n.role);
+        }
+        for (const st of g.steps) {
+          expect(st.meaning && st.meaning.length).toBeGreaterThan(10);
+          expect(Array.isArray(st.weights)).toBe(true);
+          for (const w of st.weights!) {
+            expect(w.symbol.length).toBeGreaterThan(0);
+            expect(w.shape.length).toBeGreaterThan(0);
+          }
+        }
+        // 至少一个 step 标记了固定权重
+        expect(g.steps.some((s) => (s.weights?.length ?? 0) > 0)).toBe(true);
+      }
+    }
+  });
+
+  it('glossary explains d_head, mask and derived dims with concrete numbers', () => {
+    const p = getPreset('qwen25');
+    const gl = buildGlossary(p.dims, 9);
+    const map = new Map(gl.map((e) => [e.term, e]));
+    expect(map.get('d_head')?.desc).toContain('3584');
+    expect(map.get('d_head')?.desc).toContain('28');
+    expect(map.get('d_head')?.desc).toContain('128');
+    expect(map.get('mask')?.desc).toContain('−∞');
+    expect(map.get('T')?.desc).toContain('9');
+    const ds = buildGlossary(getPreset('deepseek-v32').dims, 9).map((e) => e.term).join(',');
+    expect(ds).toContain('kv_lora_rank');
+    expect(ds).toContain('DSA / Indexer');
+    const v41 = buildGlossary(getPreset('deepseek-v41-flash').dims, 9).map((e) => e.term).join(',');
+    expect(v41).toContain('hc_mult');
+    expect(v41).toContain('Engram');
+  });
+
+  it('sampling pipeline has 7 steps ending with vocab lookup', () => {
+    expect(SAMPLING_STEPS.length).toBe(7);
+    expect(SAMPLING_STEPS.map((s) => s.id)).toEqual(['final', 'logits', 'temperature', 'topk', 'softmax', 'sample', 'lookup']);
+    for (const st of SAMPLING_STEPS) {
+      expect(st.formula.length).toBeGreaterThan(0);
+      expect(st.meaning.length).toBeGreaterThan(20);
+    }
+    expect(SAMPLING_STEPS[6].title).toContain('词表');
+  });
+
+  it('algorithm presets exist with formulas, meaning, params', () => {
+    const ids = ALGOS.map((a) => a.id);
+    for (const id of ['rmsnorm', 'softmax', 'swiglu', 'positional', 'sampling', 'dropout']) expect(ids).toContain(id);
+    for (const a of ALGOS) {
+      expect(a.formulas.length).toBeGreaterThan(0);
+      expect(a.meaning.length).toBeGreaterThan(20);
+      expect(a.params.length).toBeGreaterThan(0);
+      for (const prm of a.params) {
+        expect(prm.default).toBeGreaterThanOrEqual(prm.min);
+        expect(prm.default).toBeLessThanOrEqual(prm.max);
+      }
+    }
+    expect(getAlgo('softmax').name).toContain('Softmax');
   });
 
   it('dims match published configs', () => {
@@ -154,7 +240,7 @@ describe('model presets & layer graphs', () => {
           for (const out of st.outputs) expect(nodeIds.has(out)).toBe(true);
           for (const line of st.formulas) {
             for (const part of line) {
-              if (typeof part !== 'string') expect(nodeIds.has(part.sym)).toBe(true);
+              if (typeof part !== 'string' && !part.weight && !part.sym.startsWith('weight:')) expect(nodeIds.has(part.sym)).toBe(true);
             }
           }
         }
@@ -210,6 +296,11 @@ describe('layer node values', () => {
     expect(vals.Y.real).toBe(true);
     expect(vals.A.real).toBe(true);
     expect(vals.Y.data.length).toBe(g.nodes.find((n) => n.id === 'Y')!.heat[0] * g.nodes.find((n) => n.id === 'Y')!.heat[1]);
+    // Toy 保留完整张量（用于“查看全部元素”弹窗）
+    expect(vals.Y.full?.rows).toBe(64);
+    expect(vals.Y.full?.cols).toBe(r.T);
+    expect(vals.Y.full?.data.length).toBe(64 * r.T);
+    expect(vals.A.full?.rows).toBe(r.T);
 
     const ds = getPreset('deepseek-v32');
     const g2 = ds.layerGraph('moe_dsa', 10);

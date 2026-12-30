@@ -56,6 +56,7 @@ export class LayerGraph {
   private activeEdges: EdgeDisp[] = [];
   private writingNodes = new Set<string>();
   private callbacks: LayerGraphCallbacks;
+  private orbitRings: THREE.Mesh[] = [];
 
   constructor(spec: LayerGraphSpec, values: Record<string, NodeValues>, callbacks: LayerGraphCallbacks = {}) {
     this.spec = spec;
@@ -129,6 +130,17 @@ export class LayerGraph {
     for (const edge of spec.edges) this.createEdge(edge);
 
     this.bounds = { width, height };
+    // 选中/活动节点的动态环绕高亮（两条旋转轨道环）
+    for (let i = 0; i < 2; i++) {
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(NODE_W * 0.62, 0.045, 8, 64),
+        new THREE.MeshBasicMaterial({ color: i === 0 ? '#22d3ee' : '#fde047', transparent: true, opacity: 0.95 }),
+      );
+      ring.visible = false;
+      ring.position.z = 0.4;
+      this.group.add(ring);
+      this.orbitRings.push(ring);
+    }
     this.setValues(values);
     this.setCursor(0);
   }
@@ -379,6 +391,23 @@ export class LayerGraph {
       nd.ringMat.opacity = showRing ? 0.95 : 0;
     }
 
+    // 环绕高亮：优先围绕选中张量，否则围绕当前步骤写入的第一个输出张量
+    const orbitTargets: string[] = [];
+    if (this.selected && this.nodes.has(this.selected)) orbitTargets.push(this.selected);
+    else if (this.writingNodes.size > 0) orbitTargets.push([...this.writingNodes][0]);
+    this.orbitRings.forEach((ring, idx) => {
+      const targetId = orbitTargets[Math.min(idx, orbitTargets.length - 1)];
+      const nd = targetId ? this.nodes.get(targetId) : undefined;
+      if (!nd || idx >= Math.max(1, orbitTargets.length)) {
+        ring.visible = false;
+        return;
+      }
+      ring.visible = true;
+      ring.position.x = nd.x;
+      ring.position.y = nd.y;
+      ring.position.z = 0.45;
+    });
+
     this.activeEdges = [];
     for (const e of this.edges) {
       const isDone = e.stepIndex < done;
@@ -416,6 +445,16 @@ export class LayerGraph {
       const nd = this.nodes.get(id);
       if (nd && nd.ring.visible && this.selected !== id) nd.ringMat.opacity = 0.35 + pulse * 0.65;
     }
+    // 环绕环旋转（不同轴/速度，形成动态环绕感）
+    this.orbitRings.forEach((ring, i) => {
+      if (!ring.visible) return;
+      const sp = i === 0 ? 1.6 : -2.1;
+      ring.rotation.x = Math.PI / 2 + 0.5 + elapsed * sp;
+      ring.rotation.y = elapsed * (i === 0 ? 1.3 : -1.1);
+      ring.rotation.z = elapsed * (i === 0 ? 0.6 : 0.9);
+      const sc = 1 + 0.05 * Math.sin(elapsed * 4 + i);
+      ring.scale.set(sc, sc, sc);
+    });
   }
 
   nodeScreenName(nodeId: string): string {

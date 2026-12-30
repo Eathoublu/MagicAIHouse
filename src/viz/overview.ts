@@ -93,17 +93,25 @@ export class Overview {
     }
     const zLast = this.layerZ(n - 1);
     const zFinal = zLast - Math.max(8, this.layerSpacing + 2.5);
-    const zLogits = zFinal - 9;
-    const zSample = zLogits - 9;
-    this.addSlab('final', 'norm', zFinal, undefined, 'final', 'Final Norm', `[ T × ${preset.dims.d} ]`);
-    this.addSlab('logits', 'logits', zLogits, undefined, 'logits', `Logits · Softmax`, `[ T × vocab ${preset.dims.vocab} ]`);
-    this.addSlab('sample', 'sample', zSample, undefined, 'sample', 'Sample · Next Token', `采样下一个 Token`);
-    stages.push({ id: 'final', label: 'Final Norm', z: zFinal });
-    stages.push({ id: 'logits', label: 'Logits · Softmax', z: zLogits });
-    stages.push({ id: 'sample', label: 'Sample', z: zSample });
+    const gap = 8.6;
+    const tailDefs: Array<{ id: string; kind: string; title: string; sub: string }> = [
+      { id: 'final', kind: 'norm', title: 'Final RMSNorm', sub: `[ T × ${preset.dims.d} ]` },
+      { id: 'logits', kind: 'logits', title: 'Logits = x · lm_headᵀ', sub: `[ T × vocab ${preset.dims.vocab} ]` },
+      { id: 'temperature', kind: 'logits', title: 'Temperature 缩放 z / T', sub: `[ vocab ${preset.dims.vocab} ]` },
+      { id: 'topk', kind: 'attention', title: 'Top-K 截断', sub: '其余候选置 −∞' },
+      { id: 'softmax', kind: 'mlp', title: 'Softmax → 概率分布', sub: `p = softmax(z″)  sum=1` },
+      { id: 'sample', kind: 'sample', title: 'Sample · 按概率采样', sub: 'i* ~ Multinomial(p)' },
+      { id: 'lookup', kind: 'sample', title: 'Vocab Lookup · 查表', sub: 'token = vocab[i*]' },
+    ];
+    tailDefs.forEach((t, i) => {
+      const z = zFinal - i * gap;
+      this.addSlab(t.id, t.kind, z, undefined, t.id, t.title, t.sub);
+      stages.push({ id: t.id, label: t.title, z });
+    });
+    const zTail = zFinal - (tailDefs.length - 1) * gap;
     this.stages = stages;
     this.zMax = Z_TOKENS;
-    this.zMin = zSample;
+    this.zMin = zTail;
 
     // 主干流动曲线
     const pts = stages.map((s) => new THREE.Vector3(0, -SLAB_H / 2 - 1.2, s.z));
@@ -298,8 +306,22 @@ export class Overview {
         drawHeatmap(slab.canvas, d, T, transposeTD(result.finalNorm, T, d), maxAbs(result.finalNorm));
         slab.texture.needsUpdate = true;
       } else if (slab.stageId === 'logits') {
+        const items = result.topK.slice(0, 8).map((t) => ({ label: t.piece, value: t.logit }));
+        const maxAbs = Math.max(...items.map((i) => Math.abs(i.value)), 0.01);
+        const scaled = items.map((i) => ({ label: i.label, value: Math.abs(i.value) / maxAbs }));
+        drawBarChart(slab.canvas, 'Logits（原始分数，可正可负）', scaled, '#60a5fa');
+        slab.texture.needsUpdate = true;
+      } else if (slab.stageId === 'temperature') {
+        const items = result.topK.slice(0, 8).map((t) => ({ label: t.piece, value: Math.max(0, t.logit) }));
+        drawBarChart(slab.canvas, 'z / T  （Temperature 缩放后）', items, '#fbbf24');
+        slab.texture.needsUpdate = true;
+      } else if (slab.stageId === 'topk') {
         const items = result.topK.slice(0, 8).map((t) => ({ label: t.piece, value: t.prob }));
-        drawBarChart(slab.canvas, `P(next | context)  T=${T}`, items, '#60a5fa');
+        drawBarChart(slab.canvas, `Top-K 截断（保留前 ${Math.min(8, result.topK.length)}）`, items, '#a78bfa');
+        slab.texture.needsUpdate = true;
+      } else if (slab.stageId === 'softmax') {
+        const items = result.topK.slice(0, 8).map((t) => ({ label: t.piece, value: t.prob }));
+        drawBarChart(slab.canvas, `Softmax 概率  Σp=1`, items, '#f472b6');
         slab.texture.needsUpdate = true;
       } else if (slab.stageId === 'sample') {
         const ctx = slab.canvas.getContext('2d')!;
@@ -309,13 +331,29 @@ export class Overview {
         ctx.fillStyle = '#f472b6';
         ctx.font = '700 30px ui-sans-serif, system-ui, sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText('采样结果 · 下一个 Token', HEAT_W / 2, 70);
+        ctx.fillText('Sample：按概率抽中的 id', HEAT_W / 2, 70);
+        ctx.fillStyle = '#fdf2f8';
+        ctx.font = '800 92px ui-sans-serif, system-ui, sans-serif';
+        ctx.fillText(result.sampledTokenId !== null ? `id ${result.sampledTokenId}` : '—', HEAT_W / 2, 190);
+        ctx.fillStyle = 'rgba(148,163,184,0.9)';
+        ctx.font = '500 24px ui-monospace, monospace';
+        ctx.fillText(`${result.elapsedMs.toFixed(1)} ms`, HEAT_W / 2, 280);
+        slab.texture.needsUpdate = true;
+      } else if (slab.stageId === 'lookup') {
+        const ctx = slab.canvas.getContext('2d')!;
+        ctx.clearRect(0, 0, HEAT_W, HEAT_H);
+        ctx.fillStyle = '#070b14';
+        ctx.fillRect(0, 0, HEAT_W, HEAT_H);
+        ctx.fillStyle = '#f472b6';
+        ctx.font = '700 30px ui-sans-serif, system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('Vocab Lookup · 下一个 Token', HEAT_W / 2, 70);
         ctx.fillStyle = '#fdf2f8';
         ctx.font = '800 92px ui-sans-serif, system-ui, sans-serif';
         ctx.fillText(result.sampledPiece ? result.sampledPiece.slice(0, 12) : '—', HEAT_W / 2, 190);
         ctx.fillStyle = 'rgba(148,163,184,0.9)';
         ctx.font = '500 24px ui-monospace, monospace';
-        ctx.fillText(`id=${result.sampledTokenId ?? '—'} · ${result.elapsedMs.toFixed(1)} ms`, HEAT_W / 2, 280);
+        ctx.fillText(`vocab[${result.sampledTokenId ?? '—'}] → 接入下一轮输入`, HEAT_W / 2, 280);
         slab.texture.needsUpdate = true;
       }
     }
@@ -324,17 +362,41 @@ export class Overview {
   /** 设置每层状态（时间切片）以及高亮 */
   setLayerStates(states: LayerState[]): void {
     this.layerStates = states;
+    const stageTailIds = ['final', 'logits', 'temperature', 'topk', 'softmax', 'sample', 'lookup'];
     for (const slab of this.slabs) {
       let st: LayerState = 'done';
       if (slab.layerIndex !== undefined) st = states[slab.layerIndex] ?? 'pending';
+      if (slab.layerIndex === undefined) {
+        if (this.activeStage === slab.stageId) st = 'active';
+        else if (slab.stageId === 'final' && (this.activeStage === 'logits' || this.activeStage === 'temperature' || this.activeStage === 'topk' || this.activeStage === 'softmax' || this.activeStage === 'sample' || this.activeStage === 'lookup')) st = 'done';
+        else if (slab.stageId === 'logits' && this.activeStage && stageTailIds.indexOf(this.activeStage) > stageTailIds.indexOf('logits')) st = 'done';
+        else if (this.activeStage && stageTailIds.indexOf(this.activeStage) > stageTailIds.indexOf(slab.stageId ?? '')) st = 'done';
+        else if (this.activeStage) st = 'pending';
+        else st = 'done';
+      }
       const active = st === 'active';
       const pending = st === 'pending';
-      slab.panelMat.opacity = pending ? 0.3 : 1;
-      slab.borderMat.opacity = pending ? 0.25 : 0.9;
-      if (slab.labelMat) slab.labelMat.opacity = pending ? 0.3 : 1;
-      slab.ring.visible = active;
-      slab.ringMat.opacity = active ? 0.9 : 0;
+      const hiddenByFocus = this.focusStageId !== null && slab.stageId !== this.focusStageId;
+      slab.panelMat.opacity = hiddenByFocus ? 0.05 : pending ? 0.3 : 1;
+      slab.borderMat.opacity = hiddenByFocus ? 0.06 : pending ? 0.25 : 0.9;
+      if (slab.labelMat) slab.labelMat.opacity = hiddenByFocus ? 0.05 : pending ? 0.3 : 1;
+      slab.ring.visible = active && !hiddenByFocus;
+      slab.ringMat.opacity = active && !hiddenByFocus ? 0.9 : 0;
     }
+  }
+
+  private activeStage: string | null = null;
+  private focusStageId: string | null = null;
+
+  setFocusStage(stageId: string | null): void {
+    this.focusStageId = stageId;
+    this.tokenGroup.visible = !stageId || stageId === 'tokenize';
+    this.linesGroup.visible = !stageId;
+    this.setLayerStates(this.layerStates);
+  }
+  setActiveStage(stageId: string | null): void {
+    this.activeStage = stageId;
+    this.setLayerStates(this.layerStates);
   }
 
   /** 高亮某层（悬停/选中/调试定位） */
