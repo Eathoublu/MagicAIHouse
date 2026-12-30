@@ -3,7 +3,7 @@
 
 import type { EncodedToken } from './types';
 
-export const VOCAB_SIZE = 768;
+export const VOCAB_SIZE = 640;
 const BYTE_TOKENS = 256; // id 0..255 表示单个原始字节（UTF-8 byte-level fallback）
 
 // 常用英文片段 / 常用中文词与字 / 标点。会按 UTF-8 字节长度降序做最长匹配。
@@ -59,6 +59,15 @@ export function createTokenizer(): Tokenizer {
     if (nextId >= VOCAB_SIZE) break;
     seen.add(text);
     entries.push({ id: nextId, text, bytes: toBytes(text) });
+    nextId++;
+  }
+  // 用单字符（A-Z, a-z, 常用符号）把词表填满到 VOCAB_SIZE
+  const pad = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz~!@#$%^&*()_+-=[]{}|;:,.<>?';
+  for (const ch of pad) {
+    if (nextId >= VOCAB_SIZE) break;
+    if (seen.has(ch)) continue;
+    seen.add(ch);
+    entries.push({ id: nextId, text: ch, bytes: toBytes(ch) });
     nextId++;
   }
   // 最长匹配：按字节长度降序

@@ -32,7 +32,7 @@ export function createDemoSpec(overrides: DemoSpecOverrides = {}): ModelSpec {
   const nHeads = overrides.nHeads ?? 4;
   const dMlp = overrides.dMlp ?? 128;
   const maxSeq = overrides.maxSeq ?? 48;
-  const vocabSize = overrides.vocabSize ?? 768;
+  const vocabSize = overrides.vocabSize ?? 640;
 
   const blocks: BlockSpec[] = [];
   for (let i = 0; i < nLayers; i++) {

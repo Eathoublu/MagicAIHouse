@@ -104,11 +104,12 @@ export class ToyTransformer {
             norm2Done = true;
           }
         } else if (op.kind === 'attention') {
-          const { q, k, v, weights: attn, out } = causalAttention(x, T, d, H, dHead, lw.wq, lw.wk, lw.wv, lw.wo);
+          const { q, k, v, weights: attn, out, preOut } = causalAttention(x, T, d, H, dHead, lw.wq, lw.wk, lw.wv, lw.wo);
           trace.q = q;
           trace.k = k;
           trace.v = v;
           trace.attnWeights = attn;
+          trace.attnPreOut = preOut;
           trace.attnOut = out;
           x = out;
           attnDone = true;
@@ -121,7 +122,8 @@ export class ToyTransformer {
             x = addMatrices(trace.afterAttn ?? trace.input, x);
           }
         } else if (op.kind === 'mlp') {
-          const { hidden, out } = mlp(x, T, d, dMlp, lw.w1, lw.w2);
+          const { pre, hidden, out } = mlp(x, T, d, dMlp, lw.w1, lw.w2);
+          trace.mlpPre = pre;
           trace.mlpHidden = hidden;
           trace.mlpOut = out;
           x = out;
@@ -248,7 +250,7 @@ function causalAttention(
   wk: Float32Array,
   wv: Float32Array,
   wo: Float32Array,
-): { q: Float32Array; k: Float32Array; v: Float32Array; weights: Float32Array; out: Float32Array } {
+): { q: Float32Array; k: Float32Array; v: Float32Array; weights: Float32Array; out: Float32Array; preOut: Float32Array } {
   const q = linear(x, T, d, wq, d);
   const k = linear(x, T, d, wk, d);
   const v = linear(x, T, d, wv, d);
@@ -288,7 +290,7 @@ function causalAttention(
     }
   }
   const out = linear(headOut, T, d, wo, d);
-  return { q, k, v, weights: attn, out };
+  return { q, k, v, weights: attn, out, preOut: headOut };
 }
 
 function linear(x: Float32Array, T: number, din: number, W: Float32Array, dout: number): Float32Array {
@@ -308,12 +310,12 @@ function gelu(v: number): number {
   return 0.5 * v * (1 + Math.tanh(c * (v + 0.044715 * v * v * v)));
 }
 
-function mlp(x: Float32Array, T: number, d: number, dMlp: number, w1: Float32Array, w2: Float32Array): { hidden: Float32Array; out: Float32Array } {
+function mlp(x: Float32Array, T: number, d: number, dMlp: number, w1: Float32Array, w2: Float32Array): { pre: Float32Array; hidden: Float32Array; out: Float32Array } {
   const pre = linear(x, T, d, w1, dMlp);
   const hidden = new Float32Array(T * dMlp);
   for (let i = 0; i < pre.length; i++) hidden[i] = gelu(pre[i]);
   const out = linear(hidden, T, dMlp, w2, d);
-  return { hidden, out };
+  return { pre, hidden, out };
 }
 
 export function softmax(logits: Float32Array, temperature: number): Float32Array {

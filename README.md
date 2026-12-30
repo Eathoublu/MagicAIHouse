@@ -4,13 +4,22 @@
 
 - 🌐 站点：https://eathoublu.github.io/MagicAIHouse/
 - 🧪 **实验室 Lab**：three.js 三维可视化，展示大模型从输入到输出的完整推理流程：
-  文本 → Tokenize → Embedding → N 层 Transformer（RMSNorm / 因果自注意力 Q·K·V / 残差 / MLP）→ Final RMSNorm → Logits · Softmax → 采样下一个词。
-  - 整模型视角 ↔ 单层聚焦 ↔ 层内展开（Q/K/V、注意力矩阵、MLP 隐层等 8 个中间张量）
-  - 输入任意文本，用矩阵色块（热力图）实时显示真实前向计算的激活值；Token 流动连线 + 流动粒子
-  - 采样：Temperature / Top-K，可连续“采样下一个词”演示自回归生成
-  - 权重为确定性随机种子生成的参数（可一键换种子），但所有数值来自真实前向计算
-  - 架构由 `src/model/spec.ts` 数据驱动，便于扩展新架构/新算子
+  - **多模型预设**（可切换，按需渲染）：`Toy-64`（浏览器内真实前向计算）、`GPT-2 124M`、`Qwen2.5-7B`（GQA+RoPE+SwiGLU）、`DeepSeek-V3`（MLA+DeepSeekMoE）、`DeepSeek-V3.2-Exp`（MLA+DSA 稀疏注意力 + MoE）；架构参数来自官方论文/配置（见各预设来源链接）
+  - **整模型视角**：Token → Embedding → 每层 slab（已更新/即将更新/未更新 时间切片状态）→ Final Norm → Logits → Sample
+  - **层内计算图**（点击任意层进入，垂直正对机位）：输入/输出张量、Q/K/V、Attention [H×T×T]、MLP/MoE、Router 等中间矩阵按 3D 计算图排布，粗连线 + 箭头 + 残差弧形连接；每个张量明确标注形状 `[ T × d ]`；每个算子有公式与说明，公式里的符号可点击高亮对应 3D 张量（反之点击节点也能看到形状/数值/公式）
+  - **层内放映动画**：播放/暂停/上一步/下一步/点击任意步骤；活动边上粒子流动、写入节点呼吸高亮；残差连接高亮显示
+  - **层间飞跃**：上一层的箭头在相邻层之间平滑切换（上层/下层悬浮按钮 + 检查器内按钮）
+  - **Debug 单步**：类似 Prefill/采样按钮，但按算子逐步执行（全局时间切片：已完成 / 即将更新 / 未更新），自动跳转到当前正在流转的层与步骤
+  - **相机自由**：拖拽旋转 / 滚轮缩放 / 右键平移不会被回弹；悬浮「回到默认视角」按钮随时复位
+  - 采样：Temperature / Top-K，可连续“采样下一个词”演示自回归生成；Toy 模型可一键换随机种子
 - 📚 **博客 Blog**：Markdown 文章，按「专栏」组织，支持代码高亮、表格、图片与引用样式。
+
+## 测试
+
+```bash
+npm test             # Vitest 单元测试（分词器 / 前向计算 / 5 个模型预设 / 计算图结构 / 节点值）
+python3 tests/e2e.py # Playwright 端到端（本地 dist；可用 BASE_URL 指向线上地址）
+```
 
 ## 开发
 
@@ -25,9 +34,10 @@ npm run typecheck  # TypeScript 检查
 
 ```
 src/
-  model/        前向计算引擎（rng / tokenizer / spec / transformer）
-  viz/          three.js 三维渲染（model3d / colors）
+  model/        前向计算引擎与架构预设（rng / tokenizer / spec / architectures / values / transformer）
+  viz/          three.js 三维渲染（scene / overview / layerGraph / textures / colors）
   ui/           实验室控制与检视器（lab.ts）、博客（blog.ts）
+tests/          vitest 单元测试（unit.test.ts）+ Playwright 端到端（e2e.py）
   blog/posts/   Markdown 文章（frontmatter: title/date/column/tags/summary）
 public/blog/img/ 文章图片（SVG/PNG 等）
 .github/workflows/deploy.yml  推送 main 自动构建并发布到 gh-pages
@@ -52,5 +62,6 @@ summary: "一句话摘要"
 
 ## 部署
 
-推送到 `main` 后，GitHub Actions（`.github/workflows/deploy.yml`）会 `npm ci && npm run build`，
+推送到 `main` 后，GitHub Actions（`.github/workflows/deploy.yml`）会 `npm ci && npm test && npm run build`，
 并用 `peaceiris/actions-gh-pages` 将 `dist/` 发布到 `gh-pages` 分支，GitHub Pages 从该分支提供服务。
+（首次启用 Pages 经验：用用户 SSH 直接 push 一个 `gh-pages` 分支即可触发自动启用，见 edward/knowledge/explorations/github-pages-auto-enable.md）

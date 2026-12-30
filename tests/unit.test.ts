@@ -1,0 +1,230 @@
+import { describe, it, expect } from 'vitest';
+import { createTokenizer, VOCAB_SIZE } from '../src/model/tokenizer';
+import { createDemoSpec } from '../src/model/spec';
+import { ToyTransformer, sampleNext, softmax, topKFromProbs } from '../src/model/transformer';
+import { Rng } from '../src/model/rng';
+import { PRESET_ORDER, getPreset } from '../src/model/architectures';
+import { computeLayerValues, resampleTD } from '../src/model/values';
+
+describe('tokenizer', () => {
+  const tk = createTokenizer();
+  it('encodes Chinese + English + punctuation deterministically', () => {
+    const a = tk.encode('AI 让 每个人 理解 大模型 的原理！');
+    const b = tk.encode('AI 让 每个人 理解 大模型 的原理！');
+    expect(a.map((t) => t.id)).toEqual(b.map((t) => t.id));
+    expect(a.length).toBeGreaterThan(4);
+    for (const t of a) {
+      expect(t.id).toBeGreaterThanOrEqual(0);
+      expect(t.id).toBeLessThan(VOCAB_SIZE);
+      expect(t.piece.length).toBeGreaterThan(0);
+    }
+  });
+  it('handles empty string and emoji (byte fallback)', () => {
+    expect(tk.encode('')).toEqual([]);
+    const emoji = tk.encode('🦄');
+    expect(emoji.length).toBeGreaterThan(0);
+    for (const t of emoji) expect(t.id).toBeLessThan(256);
+  });
+  it('every vocab id has a displayable piece', () => {
+    for (let i = 0; i < VOCAB_SIZE; i++) {
+      const p = tk.piece(i);
+      expect(typeof p).toBe('string');
+      expect(p.length).toBeGreaterThan(0);
+      expect(p.startsWith('<id')).toBe(false);
+    }
+  });
+});
+
+describe('toy transformer forward pass', () => {
+  const spec = createDemoSpec();
+  const model = new ToyTransformer(spec);
+  const res = model.run('AI 大模型 原理');
+
+  it('produces finite activations and shapes', () => {
+    const T = res.T;
+    expect(T).toBeGreaterThan(0);
+    expect(res.embedding.length).toBe(T * spec.dModel);
+    expect(res.layers.length).toBe(spec.nLayers);
+    for (const layer of res.layers) {
+      expect(layer.output.length).toBe(T * spec.dModel);
+      expect(layer.q?.length).toBe(T * spec.dModel);
+      expect(layer.attnWeights?.length).toBe(spec.nHeads * T * T);
+      expect(layer.attnPreOut?.length).toBe(T * spec.dModel);
+      expect(layer.mlpPre?.length).toBe(T * spec.dMlp);
+      expect(layer.mlpHidden?.length).toBe(T * spec.dMlp);
+    }
+    for (const v of res.probs) {
+      expect(Number.isFinite(v)).toBe(true);
+      expect(v).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it('attention weights are causal and normalized per row', () => {
+    const T = res.T;
+    const H = spec.nHeads;
+    const w = res.layers[0].attnWeights!;
+    for (let h = 0; h < H; h++) {
+      for (let t = 0; t < T; t++) {
+        let sum = 0;
+        for (let s = 0; s < T; s++) {
+          const val = w[h * T * T + t * T + s];
+          sum += val;
+          if (s > t) expect(val).toBe(0);
+        }
+        expect(sum).toBeCloseTo(1, 4);
+      }
+    }
+  });
+
+  it('probabilities sum to 1 and topK is sorted', () => {
+    const sum = res.probs.reduce((a, b) => a + b, 0);
+    expect(sum).toBeCloseTo(1, 4);
+    for (let i = 1; i < res.topK.length; i++) {
+      expect(res.topK[i - 1].prob).toBeGreaterThanOrEqual(res.topK[i].prob);
+    }
+  });
+
+  it('deterministic for same seed, different for different seed', () => {
+    const other = new ToyTransformer(createDemoSpec({ seed: 12345 }));
+    const a = new ToyTransformer(createDemoSpec({ seed: 42 })).run('hello 大模型');
+    const b = new ToyTransformer(createDemoSpec({ seed: 42 })).run('hello 大模型');
+    const c = other.run('hello 大模型');
+    expect(Array.from(a.probs.slice(0, 20))).toEqual(Array.from(b.probs.slice(0, 20)));
+    expect(Array.from(a.probs.slice(0, 20))).not.toEqual(Array.from(c.probs.slice(0, 20)));
+  });
+
+  it('sampling is deterministic with seeded Rng and respects topK', () => {
+    const logits = model.logitsOfLast(res);
+    const s1 = sampleNext(logits, 1.0, 5, new Rng(7));
+    const s2 = sampleNext(logits, 1.0, 5, new Rng(7));
+    expect(s1.id).toBe(s2.id);
+    const order = Array.from(logits.keys()).sort((x, y) => logits[y] - logits[x]).slice(0, 5);
+    expect(order).toContain(s1.id);
+    const sm = softmax(new Float32Array([1, 2, 3]), 1);
+    expect(sm.reduce((a, b) => a + b, 0)).toBeCloseTo(1, 5);
+    const tk = topKFromProbs(sm, (id) => String(id), 2);
+    expect(tk.length).toBe(2);
+    expect(tk[0].id).toBe(2);
+  });
+
+  it('next-token continuation keeps sequence growing', () => {
+    const t1 = model.run('AI');
+    const ids = t1.tokens.map((t) => t.id);
+    ids.push(t1.sampledTokenId!);
+    const t2 = model.forwardWithIds(ids);
+    expect(t2.T).toBe(t1.T + 1);
+  });
+});
+
+describe('model presets & layer graphs', () => {
+  it('exposes 5 presets in order', () => {
+    expect(PRESET_ORDER).toEqual(['toy', 'gpt2', 'qwen25', 'deepseek-v3', 'deepseek-v32']);
+  });
+
+  it('dims match published configs', () => {
+    const gpt2 = getPreset('gpt2').dims;
+    expect([gpt2.nLayers, gpt2.d, gpt2.nHeads, gpt2.dFF, gpt2.vocab]).toEqual([12, 768, 12, 3072, 50257]);
+    const qwen = getPreset('qwen25').dims;
+    expect([qwen.nLayers, qwen.d, qwen.nHeads, qwen.nKvHeads, qwen.dFF, qwen.vocab]).toEqual([28, 3584, 28, 4, 18944, 152064]);
+    const v3 = getPreset('deepseek-v3').dims;
+    expect([v3.nLayers, v3.d, v3.nHeads, v3.nRoutedExperts, v3.topKExperts, v3.nSharedExperts, v3.kvLoraRank, v3.qLoraRank, v3.moeInter]).toEqual([61, 7168, 128, 256, 8, 1, 512, 1536, 2048]);
+    const v32 = getPreset('deepseek-v32').dims;
+    expect([v32.indexTopK, v32.indexNHeads, v32.indexHeadDim]).toEqual([2048, 64, 128]);
+  });
+
+  it('layer plans sum to nLayers and layerGraph is structurally valid', () => {
+    const T = 12;
+    for (const id of PRESET_ORDER) {
+      const preset = getPreset(id);
+      const planSum = preset.layerPlan.reduce((a, p) => a + p.count, 0);
+      expect(planSum).toBe(preset.dims.nLayers);
+      const kinds = new Set<string>();
+      for (let i = 0; i < preset.dims.nLayers; i++) kinds.add(preset.layerKindAt(i).kind);
+      for (const kind of kinds) {
+        const g = preset.layerGraph(kind, T);
+        expect(g.steps.length).toBeGreaterThan(3);
+        const nodeIds = new Set(g.nodes.map((n) => n.id));
+        for (const n of g.nodes) {
+          expect(n.shape).toMatch(/\d+ × \d+/);
+          expect(n.heat[0]).toBeGreaterThan(0);
+          expect(n.heat[1]).toBeGreaterThan(0);
+        }
+        for (const st of g.steps) {
+          for (const inp of st.inputs) expect(nodeIds.has(inp)).toBe(true);
+          for (const out of st.outputs) expect(nodeIds.has(out)).toBe(true);
+          for (const line of st.formulas) {
+            for (const part of line) {
+              if (typeof part !== 'string') expect(nodeIds.has(part.sym)).toBe(true);
+            }
+          }
+        }
+        for (const e of g.edges) {
+          expect(nodeIds.has(e.from)).toBe(true);
+          expect(nodeIds.has(e.to)).toBe(true);
+        }
+        expect(g.edges.some((e) => e.kind === 'residual')).toBe(true);
+        expect(g.edges.some((e) => e.kind === 'flow')).toBe(true);
+      }
+    }
+  });
+
+  it('architecture-specific ops and shapes appear', () => {
+    const T = 12;
+    const gpt2 = getPreset('gpt2').layerGraph('dense', T);
+    expect(gpt2.nodes.find((n) => n.id === 'Q')?.shape).toBe(`${T} × ${768}`);
+    const actStep = gpt2.steps.find((s) => s.id === 'mlp_act')!;
+    const actText = actStep.formulas.map((l) => l.map((p) => (typeof p === 'string' ? p : p.text)).join('')).join(' ');
+    expect(actText).toContain('GELU');
+
+    const qwen = getPreset('qwen25').layerGraph('dense', T);
+    expect(qwen.nodes.find((n) => n.id === 'K')?.shape).toBe(`${T} × ${4 * 128}`);
+    expect(qwen.nodes.find((n) => n.id === 'Q')?.shape).toBe(`${T} × ${28 * 128}`);
+    expect(qwen.steps.some((s) => s.id === 'rope')).toBe(true);
+    expect(qwen.steps.some((s) => s.id === 'mlp_act')).toBe(true);
+    expect(qwen.nodes.some((n) => n.id === 'G')).toBe(true);
+
+    const v3moe = getPreset('deepseek-v3').layerGraph('moe', T);
+    expect(v3moe.nodes.find((n) => n.id === 'Ckv')?.shape).toBe(`${T} × 512`);
+    expect(v3moe.steps.some((s) => s.id === 'moe_router')).toBe(true);
+    expect(v3moe.steps.some((s) => s.id === 'lightning_indexer')).toBe(false);
+    expect(v3moe.nodes.find((n) => n.id === 'R')?.shape).toBe(`${T} × 256`);
+
+    const v32moe = getPreset('deepseek-v32').layerGraph('moe_dsa', T);
+    expect(v32moe.steps.some((s) => s.id === 'lightning_indexer')).toBe(true);
+    expect(v32moe.nodes.find((n) => n.id === 'Idx')?.shape).toBe(`${T} × ${T}`);
+    expect(v32moe.steps.some((s) => s.id === 'moe_router')).toBe(true);
+
+    const v3dense = getPreset('deepseek-v3').layerGraph('dense', T);
+    expect(v3dense.steps.some((s) => s.id === 'moe_router')).toBe(false);
+  });
+});
+
+describe('layer node values', () => {
+  it('toy uses real activation values; big models use deterministic synthetic', () => {
+    const toy = getPreset('toy');
+    const model = new ToyTransformer(createDemoSpec({ seed: toy.seed }));
+    const r = model.run('AI 大模型');
+    const g = toy.layerGraph('dense', r.T);
+    const vals = computeLayerValues(toy, g, r.layers[0], r.T, 0);
+    expect(vals.X.real).toBe(true);
+    expect(vals.Y.real).toBe(true);
+    expect(vals.A.real).toBe(true);
+    expect(vals.Y.data.length).toBe(g.nodes.find((n) => n.id === 'Y')!.heat[0] * g.nodes.find((n) => n.id === 'Y')!.heat[1]);
+
+    const ds = getPreset('deepseek-v32');
+    const g2 = ds.layerGraph('moe_dsa', 10);
+    const v1 = computeLayerValues(ds, g2, null, 10, 5);
+    const v2 = computeLayerValues(ds, g2, null, 10, 5);
+    expect(v1.Ckv.real).toBe(false);
+    expect(v1.R.data.length).toBe(g2.nodes.find((n) => n.id === 'R')!.heat[0] * g2.nodes.find((n) => n.id === 'R')!.heat[1]);
+    expect(Array.from(v1.Ckv.data.slice(0, 10))).toEqual(Array.from(v2.Ckv.data.slice(0, 10)));
+  });
+
+  it('resampleTD produces requested dimensions', () => {
+    const data = new Float32Array(10 * 64);
+    data.fill(1.5);
+    const out = resampleTD(data, 10, 64, 4, 5);
+    expect(out.length).toBe(20);
+    expect(out[0]).toBe(1.5);
+  });
+});

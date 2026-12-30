@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:e2e": "python3 tests/e2e.py"
   },
   "dependencies": {
     "highlight.js": "^11.10.0",
@@ -17,6 +19,7 @@
   "devDependencies": {
     "@types/three": "^0.170.0",
     "typescript": "^5.5.4",
-    "vite": "^5.4.11"
+    "vite": "^5.4.11",
+    "vitest": "^2.1.8"
   }
 }

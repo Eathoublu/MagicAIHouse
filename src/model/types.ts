@@ -48,9 +48,11 @@ export interface LayerTrace {
   k?: Float32Array; // [T, d]
   v?: Float32Array; // [T, d]
   attnWeights?: Float32Array; // [H, T, T]
+  attnPreOut?: Float32Array; // [T, H*dHead] 各头加权 V 拼接（O 投影之前）
   attnOut?: Float32Array; // [T, d]
   afterAttn?: Float32Array; // [T, d]
   norm2?: Float32Array; // [T, d]
+  mlpPre?: Float32Array; // [T, dMlp] 激活前
   mlpHidden?: Float32Array; // [T, dMlp] 激活后
   mlpOut?: Float32Array; // [T, d]
   output: Float32Array; // [T, d]
