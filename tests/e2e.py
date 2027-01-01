@@ -429,7 +429,7 @@ def main():
         # 再次打开后点击画布也会自动收起
         mp.click("#btn-toggle-left")
         mp.wait_for_timeout(500)
-        mp.mouse.click(330, 600)
+        mp.mouse.click(380, 460)
         mp.wait_for_timeout(400)
         check("left-collapsed" in (mp.get_attribute("#lab-root", "class") or ""), "点击 3D 画布可收起左侧抽屉")
         check(len(merrors) == 0, f"移动端无 console error / pageerror（{merrors[:2]}）")
