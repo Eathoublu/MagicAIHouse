@@ -255,78 +255,48 @@ export class LayerGraph {
   private buildMultiHeadLayer(): void {
     const cfg = this.mhCfg;
     if (!cfg || cfg.nHeads <= 1) return;
-    const shownH = Math.min(cfg.nHeads, 4);
-    const headColors = ['#38bdf8', '#a78bfa', '#f472b6', '#fbbf24'];
-    const attnIds = ['Q', 'K', 'V', 'Oin'];
+    const headColors = ['#38bdf8', '#a78bfa', '#f472b6', '#fbbf24', '#34d399', '#f97316'];
+    const attnIds = ['Q', 'K', 'V', 'Oin', 'A'];
     for (const id of attnIds) {
       const nd = this.nodes.get(id);
       if (!nd) continue;
       const isKV = id === 'K' || id === 'V';
-      const m = isKV ? Math.min(cfg.nKvHeads, 4) : shownH;
-      for (let i = 0; i < m; i++) {
-        const mesh = new THREE.Mesh(
-          new THREE.PlaneGeometry(NODE_W * 0.8, NODE_H * 0.8),
-          new THREE.MeshBasicMaterial({ map: nd.texture, transparent: true, opacity: 0.72, side: THREE.DoubleSide }),
-        );
-        mesh.position.set(nd.x + (i - (m - 1) / 2) * 1.05, nd.y + 0.42 - i * 0.28, -0.28 * (i + 1) + 0.12);
+      const count = isKV ? cfg.nKvHeads : cfg.nHeads;
+      // 纵深堆叠：同 x/y，沿 -z 逐个排开，重合在节点后面；实际有多少个头就显示多少个
+      const spacing = Math.min(0.14, 2.8 / Math.max(1, count));
+      const geo = new THREE.PlaneGeometry(NODE_W * 0.86, NODE_H * 0.86);
+      const edgeGeo = new THREE.EdgesGeometry(new THREE.PlaneGeometry(NODE_W * 0.88, NODE_H * 0.88));
+      for (let i = 0; i < count; i++) {
+        const mat = new THREE.MeshBasicMaterial({ map: nd.texture, transparent: true, opacity: 0.88, side: THREE.DoubleSide });
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.position.set(nd.x, nd.y, 0.12 - spacing * (i + 1));
+        mesh.userData = { mhOf: id, head: i };
         this.multiGroup.add(mesh);
-        const border = new THREE.LineSegments(
-          new THREE.EdgesGeometry(new THREE.PlaneGeometry(NODE_W * 0.82, NODE_H * 0.82)),
-          new THREE.LineBasicMaterial({ color: headColors[i % headColors.length], transparent: true, opacity: 0.9 }),
-        );
+        const border = new THREE.LineSegments(edgeGeo, new THREE.LineBasicMaterial({ color: headColors[i % headColors.length], transparent: true, opacity: 0.85 }));
         border.position.copy(mesh.position);
-        border.position.z += 0.01;
+        border.position.z += 0.005;
         this.multiGroup.add(border);
       }
-      const tag = isKV
-        ? `K/V: ${cfg.nKvHeads} 个 KV 头${cfg.nKvHeads < cfg.nHeads ? `（${cfg.nHeads / cfg.nKvHeads} 个 Q 头共享一组）` : ''}，显示前 ${m} 个`
-        : `展开为 ${cfg.nHeads} 个平行头（显示前 ${m} 个）`;
-      const lbl = makeLabelSprite(tag, '#7dd3fc', undefined, 4.4);
-      lbl.sprite.position.set(nd.x, nd.y - NODE_H / 2 - 2.35, 0.6);
-      this.multiGroup.add(lbl.sprite);
-    }
-    // A 的多头：一行平行注意力矩阵
-    const a = this.nodes.get('A');
-    if (a) {
-      const y = 13.0;
-      for (let i = 0; i < shownH; i++) {
-        const x = a.x + (i - (shownH - 1) / 2) * 3.0;
-        const mesh = new THREE.Mesh(
-          new THREE.PlaneGeometry(2.65, 1.85),
-          new THREE.MeshBasicMaterial({ map: a.texture, transparent: true, opacity: 0.95, side: THREE.DoubleSide }),
-        );
-        mesh.position.set(x, y, 0.5);
-        this.multiGroup.add(mesh);
-        const border = new THREE.LineSegments(
-          new THREE.EdgesGeometry(new THREE.PlaneGeometry(2.73, 1.93)),
-          new THREE.LineBasicMaterial({ color: headColors[i % headColors.length], transparent: true, opacity: 0.95 }),
-        );
-        border.position.set(x, y, 0.52);
-        this.multiGroup.add(border);
-        const cap = makeCanvas(256, 64);
-        drawText(cap, i < cfg.nHeads ? `head ${i}  [T × T]` : '', { color: headColors[i % headColors.length], font: '600 28px ui-monospace, monospace' });
-        const ctex = new THREE.CanvasTexture(cap);
-        ctex.colorSpace = THREE.SRGBColorSpace;
-        const cs = new THREE.Sprite(new THREE.SpriteMaterial({ map: ctex, transparent: true, depthWrite: false }));
-        cs.scale.set(2.9, 0.72, 1);
-        cs.position.set(x, y - 1.28, 0.55);
-        this.multiGroup.add(cs);
+      if (id === 'A') {
+        const lbl = makeLabelSprite(`A：${count} 个头的并行 [T × T] 注意力（纵深堆叠）`, '#7dd3fc', undefined, 5.0);
+        lbl.sprite.position.set(nd.x, nd.y - NODE_H / 2 - 2.6, 0.7);
+        this.multiGroup.add(lbl.sprite);
       }
-      const caption = makeLabelSprite(
-        `多头注意力：把 d=${cfg.dModel} 拆成 H=${cfg.nHeads} 个头（每头 d_head=${cfg.dHead}），各头独立做注意力后拼接`,
-        '#fde047',
-        cfg.nKvHeads < cfg.nHeads ? `GQA：K/V 只有 ${cfg.nKvHeads} 个头，被 ${cfg.nHeads} 个 Q 头分组共享` : undefined,
-        13,
-      );
-      caption.sprite.position.set(0, y + 2.1, 0.5);
-      this.multiGroup.add(caption.sprite);
     }
+    const caption = makeLabelSprite(
+      `🎯 多头：d=${cfg.dModel} → H=${cfg.nHeads} 头 × d_head=${cfg.dHead}（Q/K/V/注意力 各 H 份纵深堆叠，实际头数全部渲染）`,
+      '#fde047',
+      cfg.nKvHeads < cfg.nHeads ? `GQA：K/V 只有 ${cfg.nKvHeads} 个头（${cfg.nHeads / cfg.nKvHeads} 个 Q 头共享一组）· 旋转视角可看到纵深堆叠的每一层` : '每头独立算一份 Q/K/V 和注意力矩阵，最后拼接 · 旋转视角可看到纵深堆叠的每一层',
+      14,
+    );
+    caption.sprite.position.set(0, 13.6, 0.8);
+    this.multiGroup.add(caption.sprite);
   }
 
   private applyLayerVisibility(): void {
     this.weightGroup.visible = this.showWeights;
     this.multiGroup.visible = this.multiHead;
-    this.bounds.height = Math.max(this.baseBounds.height, this.showWeights || this.multiHead ? (this.multiHead ? 46 : 36) : 29);
+    this.bounds.height = Math.max(this.baseBounds.height, this.showWeights || this.multiHead ? 36 : 29);
   }
 
   setShowWeights(on: boolean): void {
@@ -348,6 +318,14 @@ export class LayerGraph {
 
   isMultiHeadVisible(): boolean {
     return this.multiGroup.visible;
+  }
+
+  getMultiHeadMeshCount(): number {
+    let n = 0;
+    this.multiGroup.traverse((o) => {
+      if ((o as THREE.Mesh).isMesh && (o as THREE.Mesh).userData?.mhOf) n++;
+    });
+    return n;
   }
 
   setMultiHead(on: boolean): void {

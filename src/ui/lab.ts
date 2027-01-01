@@ -912,7 +912,7 @@ export function initLab(root: HTMLElement): void {
     if (ball) ball.classList.toggle('active', multiHead);
     if (view === 'layer' && currentLayerGraphObj) {
       currentLayerGraphObj.setMultiHead(multiHead);
-      scene.focusLayerCamera(currentLayerGraphObj, layerWorldZ);
+      // 不重置视角：保持用户当前观察机位
       renderInspector();
     } else if (mode === 'model' && multiHead) {
       // 在整模型视角打开多头时，自动进入第 1 层展示
@@ -1270,6 +1270,7 @@ export function initLab(root: HTMLElement): void {
             weightCount: currentLayerGraphObj.getWeightCount(),
             weightsVisible: currentLayerGraphObj.isWeightsVisible(),
             multiHeadVisible: currentLayerGraphObj.isMultiHeadVisible(),
+            multiHeadMeshCount: currentLayerGraphObj.getMultiHeadMeshCount(),
           }
         : null,
     getCamera: () => ({ pos: scene.camera.position.toArray(), target: scene.controls.target.toArray() }),

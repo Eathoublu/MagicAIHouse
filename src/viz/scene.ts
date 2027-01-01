@@ -108,13 +108,13 @@ export class Stage3D {
     const w = this.container.clientWidth || 1200;
     const h = this.container.clientHeight || 800;
     const aspect = w / h;
-    const rightPx = 360;
-    const leftPx = w > 900 ? 340 : 0;
-    const visibleFraction = Math.max(0.4, (w - rightPx - leftPx) / w);
+    const mobile = w <= 900;
+    const rightPx = mobile ? 0 : 360;
+    const leftPx = mobile ? 0 : 340;
+    const visibleFraction = mobile ? 0.97 : Math.max(0.4, (w - rightPx - leftPx) / w);
     const halfH = Math.tan((45 * Math.PI) / 360);
-    const dist = Math.max((view.bounds.width * 1.08) / visibleFraction / (2 * halfH * aspect), (view.bounds.height * 1.12) / (2 * halfH)) + 4;
-    // 让图形中心落在左右面板之间的可见区中心
-    const centerShift = ((rightPx - leftPx) / 2 / w) * (2 * dist * halfH * aspect) * 0.9;
+    const dist = Math.max((view.bounds.width * (mobile ? 1.03 : 1.08)) / visibleFraction / (2 * halfH * aspect), (view.bounds.height * (mobile ? 1.05 : 1.12)) / (2 * halfH)) + (mobile ? 2 : 4);
+    const centerShift = mobile ? 0 : ((rightPx - leftPx) / 2 / w) * (2 * dist * halfH * aspect) * 0.9;
     const lookX = -centerShift;
     this.tweenTo(new THREE.Vector3(lookX, 2.5, dist), new THREE.Vector3(lookX, 0.6, 0), 0.9);
   }
@@ -175,17 +175,17 @@ export class Stage3D {
     const w = this.container.clientWidth || 1200;
     const h = this.container.clientHeight || 800;
     const aspect = w / h;
-    // 右侧 Inspector 面板约 380px，会遮挡右侧；按可见宽度计算距离
-    // 右侧 Inspector 面板覆盖约 360px；左侧控制台在层详情模式默认收起
-    const rightPx = 360;
-    const visibleFraction = Math.max(0.45, (w - rightPx) / w);
+    const mobile = w <= 900;
+    // 桌面：右侧 Inspector 覆盖约 360px、左控制台收起；手机竖屏：左右面板都是隐藏抽屉 → 用整屏居中
+    const rightPx = mobile ? 0 : 360;
+    const visibleFraction = mobile ? 0.97 : Math.max(0.45, (w - rightPx) / w);
     const fovRad = (45 * Math.PI) / 180;
     const halfH = Math.tan(fovRad / 2);
-    const distW = (lg.bounds.width * 1.08) / visibleFraction / (2 * halfH * aspect);
-    const distH = (lg.bounds.height * 1.1) / (2 * halfH);
-    const dist = Math.max(distW, distH) + 4;
-    // 让图形中心落在“未被右侧面板遮挡”的可见区域中心
-    const lookX = (rightPx / w) * dist * halfH * aspect;
+    const distW = (lg.bounds.width * (mobile ? 1.04 : 1.08)) / visibleFraction / (2 * halfH * aspect);
+    const distH = (lg.bounds.height * (mobile ? 1.04 : 1.1)) / (2 * halfH);
+    const dist = Math.max(distW, distH) + (mobile ? 2 : 4);
+    // 让图形中心落在未被右侧面板遮挡的可见区域中心（手机端 = 屏幕正中）
+    const lookX = mobile ? 0 : (rightPx / w) * dist * halfH * aspect;
     this.tweenTo(new THREE.Vector3(lookX, 0, worldZ + dist), new THREE.Vector3(lookX, -0.4, worldZ), 0.95);
   }
 
