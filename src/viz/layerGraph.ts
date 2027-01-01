@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { GraphEdgeSpec, GraphNodeSpec, GraphStepSpec, LayerGraphSpec } from '../model/architectures';
 import type { NodeValues } from '../model/values';
 import { disposeObject, drawHeatmap, drawText, makeCanvas, makeLabelSprite } from './textures';
+import { Rng } from '../model/rng';
 
 const NODE_W = 3.3;
 const NODE_H = 2.05;
@@ -43,11 +44,32 @@ export interface LayerGraphCallbacks {
   onSelectNode?: (nodeId: string) => void;
 }
 
+export interface LayerGraphOptions {
+  showWeights?: boolean;
+  multiHead?: boolean;
+  multiHeadCfg?: { nHeads: number; nKvHeads: number; dModel: number; dHead: number };
+}
+
+function hashStr(s: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
 export class LayerGraph {
   readonly group = new THREE.Group();
   readonly spec: LayerGraphSpec;
   readonly pickTargets: THREE.Mesh[] = [];
   readonly bounds: { width: number; height: number };
+  private weightGroup = new THREE.Group();
+  private multiGroup = new THREE.Group();
+  private showWeights = true;
+  private multiHead = false;
+  private mhCfg: { nHeads: number; nKvHeads: number; dModel: number; dHead: number };
+  private baseBounds: { width: number; height: number };
   private nodes = new Map<string, NodeDisp>();
   private edges: EdgeDisp[] = [];
   private values: Record<string, NodeValues>;
@@ -58,10 +80,13 @@ export class LayerGraph {
   private callbacks: LayerGraphCallbacks;
   private orbitRings: THREE.Mesh[] = [];
 
-  constructor(spec: LayerGraphSpec, values: Record<string, NodeValues>, callbacks: LayerGraphCallbacks = {}) {
+  constructor(spec: LayerGraphSpec, values: Record<string, NodeValues>, callbacks: LayerGraphCallbacks = {}, opts: LayerGraphOptions = {}) {
     this.spec = spec;
     this.values = values;
     this.callbacks = callbacks;
+    this.showWeights = opts.showWeights ?? true;
+    this.multiHead = opts.multiHead ?? false;
+    this.mhCfg = opts.multiHeadCfg ?? { nHeads: 1, nKvHeads: 1, dModel: 0, dHead: 0 };
 
     const producedBy = new Map<string, number[]>();
     spec.steps.forEach((st, si) => {
@@ -130,6 +155,13 @@ export class LayerGraph {
     for (const edge of spec.edges) this.createEdge(edge);
 
     this.bounds = { width, height };
+    this.baseBounds = { width, height };
+    // 固定权重矩阵图层（橙色）+ 多头注意力图层
+    this.group.add(this.weightGroup);
+    this.group.add(this.multiGroup);
+    this.buildWeightLayer();
+    this.buildMultiHeadLayer();
+    this.applyLayerVisibility();
     // 选中/活动节点的动态环绕高亮（两条旋转轨道环）
     for (let i = 0; i < 2; i++) {
       const ring = new THREE.Mesh(
@@ -143,6 +175,184 @@ export class LayerGraph {
     }
     this.setValues(values);
     this.setCursor(0);
+  }
+
+  private buildWeightLayer(): void {
+    interface WItem { symbol: string; name: string; shape: string; note?: string; outputNodeId?: string }
+    const seen = new Set<string>();
+    const items: WItem[] = [];
+    for (const st of this.spec.steps) {
+      for (const w of st.weights ?? []) {
+        const key = `${w.symbol}|${w.shape}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        items.push({ symbol: w.symbol, name: w.name, shape: w.shape, note: w.note, outputNodeId: st.outputs[0] });
+      }
+    }
+    if (items.length === 0) return;
+    const cols = Math.min(8, items.length);
+    const rows = Math.ceil(items.length / cols);
+    const effWidth = Math.max(24, this.baseBounds.width - 4);
+    const spacing = Math.min(4.4, effWidth / cols);
+    const cardW = Math.min(3.0, spacing * 0.78);
+    const cardH = 1.85;
+    items.forEach((w, i) => {
+      const col = i % cols;
+      const row = Math.floor(i / cols);
+      const x = (col - (cols - 1) / 2) * spacing;
+      const y = -15.2 - row * 4.3;
+      const g = new THREE.Group();
+      g.position.set(x, y, 0);
+      const canvas = makeCanvas(256, 160);
+      const rng = new Rng((hashStr(w.symbol) + 7919) >>> 0);
+      const N = 12;
+      const data = new Float32Array(N * N);
+      for (let k = 0; k < data.length; k++) data[k] = rng.normal() * 0.5;
+      drawHeatmap(canvas, N, N, data, 1.6);
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      const panel = new THREE.Mesh(new THREE.PlaneGeometry(cardW, cardH), new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide }));
+      panel.userData = { weightSymbol: w.symbol };
+      g.add(panel);
+      this.pickTargets.push(panel);
+      const border = new THREE.LineSegments(
+        new THREE.EdgesGeometry(new THREE.PlaneGeometry(cardW + 0.08, cardH + 0.08)),
+        new THREE.LineBasicMaterial({ color: '#f59e0b', transparent: true, opacity: 0.95 }),
+      );
+      border.position.z = 0.02;
+      g.add(border);
+      const lbl = makeLabelSprite(`${w.symbol} 🔒`, '#fbbf24', undefined, Math.min(3.4, cardW * 1.15));
+      lbl.sprite.position.set(0, cardH / 2 + 0.52, 0.1);
+      g.add(lbl.sprite);
+      const sc = makeCanvas(512, 64);
+      drawText(sc, `[ ${w.shape} ] · 固定权重`, { color: '#fcd34d', font: '600 30px ui-monospace, monospace' });
+      const stex = new THREE.CanvasTexture(sc);
+      stex.colorSpace = THREE.SRGBColorSpace;
+      const ssp = new THREE.Sprite(new THREE.SpriteMaterial({ map: stex, transparent: true, depthWrite: false }));
+      ssp.scale.set(cardW * 1.5, 0.48, 1);
+      ssp.position.set(0, -cardH / 2 - 0.42, 0.1);
+      g.add(ssp);
+      // 连到对应算子输出节点（金色细管）
+      const out = w.outputNodeId ? this.nodes.get(w.outputNodeId) : undefined;
+      if (out) {
+        const curve = new THREE.QuadraticBezierCurve3(
+          new THREE.Vector3(x, y + cardH / 2 + 0.2, 0.1),
+          new THREE.Vector3((x + out.x) / 2, (y + out.y) / 2 - 1.2, 0.1),
+          new THREE.Vector3(out.x, out.y - NODE_H / 2 - 1.25, 0.1),
+        );
+        const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 16, 0.04, 6, false), new THREE.MeshBasicMaterial({ color: '#f59e0b', transparent: true, opacity: 0.45 }));
+        this.weightGroup.add(tube);
+      }
+      this.weightGroup.add(g);
+    });
+    // 标题
+    const title = makeLabelSprite(`🔒 固定权重矩阵（橙色，预训练后不再更新，共 ${items.length} 个）`, '#fbbf24', undefined, 9.5);
+    title.sprite.position.set(0, -13.6, 0.4);
+    this.weightGroup.add(title.sprite);
+    void rows;
+  }
+
+  private buildMultiHeadLayer(): void {
+    const cfg = this.mhCfg;
+    if (!cfg || cfg.nHeads <= 1) return;
+    const shownH = Math.min(cfg.nHeads, 4);
+    const headColors = ['#38bdf8', '#a78bfa', '#f472b6', '#fbbf24'];
+    const attnIds = ['Q', 'K', 'V', 'Oin'];
+    for (const id of attnIds) {
+      const nd = this.nodes.get(id);
+      if (!nd) continue;
+      const isKV = id === 'K' || id === 'V';
+      const m = isKV ? Math.min(cfg.nKvHeads, 4) : shownH;
+      for (let i = 0; i < m; i++) {
+        const mesh = new THREE.Mesh(
+          new THREE.PlaneGeometry(NODE_W * 0.8, NODE_H * 0.8),
+          new THREE.MeshBasicMaterial({ map: nd.texture, transparent: true, opacity: 0.72, side: THREE.DoubleSide }),
+        );
+        mesh.position.set(nd.x + (i - (m - 1) / 2) * 1.05, nd.y + 0.42 - i * 0.28, -0.28 * (i + 1) + 0.12);
+        this.multiGroup.add(mesh);
+        const border = new THREE.LineSegments(
+          new THREE.EdgesGeometry(new THREE.PlaneGeometry(NODE_W * 0.82, NODE_H * 0.82)),
+          new THREE.LineBasicMaterial({ color: headColors[i % headColors.length], transparent: true, opacity: 0.9 }),
+        );
+        border.position.copy(mesh.position);
+        border.position.z += 0.01;
+        this.multiGroup.add(border);
+      }
+      const tag = isKV
+        ? `K/V: ${cfg.nKvHeads} 个 KV 头${cfg.nKvHeads < cfg.nHeads ? `（${cfg.nHeads / cfg.nKvHeads} 个 Q 头共享一组）` : ''}，显示前 ${m} 个`
+        : `展开为 ${cfg.nHeads} 个平行头（显示前 ${m} 个）`;
+      const lbl = makeLabelSprite(tag, '#7dd3fc', undefined, 4.4);
+      lbl.sprite.position.set(nd.x, nd.y - NODE_H / 2 - 2.35, 0.6);
+      this.multiGroup.add(lbl.sprite);
+    }
+    // A 的多头：一行平行注意力矩阵
+    const a = this.nodes.get('A');
+    if (a) {
+      const y = 13.0;
+      for (let i = 0; i < shownH; i++) {
+        const x = a.x + (i - (shownH - 1) / 2) * 3.0;
+        const mesh = new THREE.Mesh(
+          new THREE.PlaneGeometry(2.65, 1.85),
+          new THREE.MeshBasicMaterial({ map: a.texture, transparent: true, opacity: 0.95, side: THREE.DoubleSide }),
+        );
+        mesh.position.set(x, y, 0.5);
+        this.multiGroup.add(mesh);
+        const border = new THREE.LineSegments(
+          new THREE.EdgesGeometry(new THREE.PlaneGeometry(2.73, 1.93)),
+          new THREE.LineBasicMaterial({ color: headColors[i % headColors.length], transparent: true, opacity: 0.95 }),
+        );
+        border.position.set(x, y, 0.52);
+        this.multiGroup.add(border);
+        const cap = makeCanvas(256, 64);
+        drawText(cap, i < cfg.nHeads ? `head ${i}  [T × T]` : '', { color: headColors[i % headColors.length], font: '600 28px ui-monospace, monospace' });
+        const ctex = new THREE.CanvasTexture(cap);
+        ctex.colorSpace = THREE.SRGBColorSpace;
+        const cs = new THREE.Sprite(new THREE.SpriteMaterial({ map: ctex, transparent: true, depthWrite: false }));
+        cs.scale.set(2.9, 0.72, 1);
+        cs.position.set(x, y - 1.28, 0.55);
+        this.multiGroup.add(cs);
+      }
+      const caption = makeLabelSprite(
+        `多头注意力：把 d=${cfg.dModel} 拆成 H=${cfg.nHeads} 个头（每头 d_head=${cfg.dHead}），各头独立做注意力后拼接`,
+        '#fde047',
+        cfg.nKvHeads < cfg.nHeads ? `GQA：K/V 只有 ${cfg.nKvHeads} 个头，被 ${cfg.nHeads} 个 Q 头分组共享` : undefined,
+        13,
+      );
+      caption.sprite.position.set(0, y + 2.1, 0.5);
+      this.multiGroup.add(caption.sprite);
+    }
+  }
+
+  private applyLayerVisibility(): void {
+    this.weightGroup.visible = this.showWeights;
+    this.multiGroup.visible = this.multiHead;
+    this.bounds.height = Math.max(this.baseBounds.height, this.showWeights || this.multiHead ? (this.multiHead ? 46 : 36) : 29);
+  }
+
+  setShowWeights(on: boolean): void {
+    this.showWeights = on;
+    this.applyLayerVisibility();
+  }
+
+  getWeightCount(): number {
+    let n = 0;
+    this.weightGroup.traverse((o) => {
+      if ((o as THREE.Mesh).isMesh && (o as THREE.Mesh).userData?.weightSymbol) n++;
+    });
+    return n;
+  }
+
+  isWeightsVisible(): boolean {
+    return this.weightGroup.visible;
+  }
+
+  isMultiHeadVisible(): boolean {
+    return this.multiGroup.visible;
+  }
+
+  setMultiHead(on: boolean): void {
+    this.multiHead = on;
+    this.applyLayerVisibility();
   }
 
   /** 写入各节点的热力图数值 */

@@ -67,6 +67,8 @@ export function initLab(root: HTMLElement): void {
   let currentValues: Record<string, NodeValues> = {};
   let currentLayerGraphObj: LayerGraph | null = null;
   let layerWorldZ = 0;
+  let showWeights = true;
+  let multiHead = false;
 
   let playing = false;
   let playTimer: number | null = null;
@@ -82,9 +84,11 @@ export function initLab(root: HTMLElement): void {
     <div class="lab" id="lab-root">
       <div id="canvas-wrap"></div>
       <button class="fab-toggle" id="btn-toggle-left" title="显示/隐藏控制台">☰</button>
+      <button class="float-ball" id="btn-multihead" title="多头模式：把 Q/K/V/注意力矩阵展开为平行的多个头（每隔一层独立计算后拼接）">🎯<span>多头</span></button>
       <button class="fab-toggle right-toggle" id="btn-toggle-right" title="显示/隐藏详情面板">ℹ️ 详情</button>
 
       <aside class="lab-panel left" id="lab-left">
+        <button class="drawer-close left-close" id="btn-close-left" title="关闭控制台">✕</button>
         <div class="panel-title">选择模型 / 原理算法</div>
         <select id="model-select" class="model-select"></select>
         <div class="model-sub" id="model-sub"></div>
@@ -370,9 +374,16 @@ export function initLab(root: HTMLElement): void {
     currentGraph = preset.layerGraph(kindInfo.kind, Math.max(1, T));
     const trace = preset.realCompute && toyResult ? toyResult.layers[layerIndex] ?? null : null;
     currentValues = computeLayerValues(preset, currentGraph, trace, Math.max(1, T), layerIndex);
-    const lg = new LayerGraph(currentGraph, currentValues, {
-      onSelectNode: (nodeId) => selectNode(nodeId),
-    });
+    const lg = new LayerGraph(
+      currentGraph,
+      currentValues,
+      { onSelectNode: (nodeId) => selectNode(nodeId) },
+      {
+        showWeights,
+        multiHead,
+        multiHeadCfg: { nHeads: preset.dims.nHeads, nKvHeads: preset.dims.nKvHeads, dModel: preset.dims.d, dHead: preset.dims.dHead },
+      },
+    );
     currentLayerGraphObj = lg;
     const ov = scene.getOverview();
     layerWorldZ = (ov ? ov.layerZOf(layerIndex) : 0) + 3.4;
@@ -840,6 +851,12 @@ export function initLab(root: HTMLElement): void {
   root.querySelector('#btn-prev-layer')?.addEventListener('click', () => switchLayer(-1));
   root.querySelector('#btn-next-layer')?.addEventListener('click', () => switchLayer(1));
   root.querySelector('#btn-toggle-left')?.addEventListener('click', () => labRoot.classList.toggle('left-collapsed'));
+  root.querySelector('#btn-close-left')?.addEventListener('click', () => setLeftCollapsed(true));
+  root.querySelector('#btn-multihead')?.addEventListener('click', () => toggleMultiHead());
+  // 手机端：点击 3D 画布收起左侧面板（避免弹开后收不回去）
+  canvasWrap.addEventListener('pointerdown', () => {
+    if (window.innerWidth <= 900 && !labRoot.classList.contains('left-collapsed')) setLeftCollapsed(true);
+  });
   root.querySelector('#btn-toggle-right')?.addEventListener('click', () => labRoot.classList.toggle('right-open'));
   root.querySelector('#btn-close-right')?.addEventListener('click', () => labRoot.classList.remove('right-open'));
 
@@ -868,11 +885,38 @@ export function initLab(root: HTMLElement): void {
       openLayer(ev.layerIndex, true);
     } else if (ev.kind === 'node' && ev.nodeId) {
       selectNode(ev.nodeId);
+    } else if (ev.kind === 'weight' && ev.symbol) {
+      showGlossaryPopup(ev.symbol);
     } else if (ev.kind === 'stage' && ev.stageId) {
       const ov = scene.getOverview();
       if (ov) scene.focusOverviewAt(ov.stageZ(ev.stageId), ev.stageId);
       selectNode(null);
       renderInspector();
+    }
+  }
+
+  // ---------------- toggles: weights layer / multi-head ----------------
+
+  function toggleWeights(): void {
+    showWeights = !showWeights;
+    if (currentLayerGraphObj) {
+      currentLayerGraphObj.setShowWeights(showWeights);
+      scene.focusLayerCamera(currentLayerGraphObj, layerWorldZ);
+    }
+    renderInspector();
+  }
+
+  function toggleMultiHead(): void {
+    multiHead = !multiHead;
+    const ball = root.querySelector('#btn-multihead') as HTMLElement | null;
+    if (ball) ball.classList.toggle('active', multiHead);
+    if (view === 'layer' && currentLayerGraphObj) {
+      currentLayerGraphObj.setMultiHead(multiHead);
+      scene.focusLayerCamera(currentLayerGraphObj, layerWorldZ);
+      renderInspector();
+    } else if (mode === 'model' && multiHead) {
+      // 在整模型视角打开多头时，自动进入第 1 层展示
+      openLayer(0, true);
     }
   }
 
@@ -1074,9 +1118,13 @@ export function initLab(root: HTMLElement): void {
       <p class="inspect-desc">${esc(g.description)}</p>
       <div class="legend-row">
         <span><i class="sw" style="background:#34d399"></i>输入张量</span>
-        <span><i class="sw" style="background:#38bdf8"></i><i class="sw" style="background:#a78bfa"></i>动态激活</span>
+        <span><i class="sw" style="background:#38bdf8"></i><i class="sw" style="background:#a78bfa"></i>动态激活（计算产生）</span>
         <span><i class="sw" style="background:#f472b6"></i>输出张量</span>
-        <span><i class="sw" style="background:#fbbf24"></i>固定权重（训练后不变）</span>
+        <span><i class="sw" style="background:#f59e0b"></i>固定权重（橙色图层 · 预训练后不变）</span>
+      </div>
+      <div class="layer-toggles">
+        <button class="btn small ${showWeights ? 'active' : ''}" id="btn-toggle-weights">🔒 固定权重矩阵图层：${showWeights ? '显示中' : '已隐藏'}</button>
+        <button class="btn small ${multiHead ? 'active' : ''}" id="btn-toggle-multihead">🎯 多头模式：${multiHead ? '开' : '关'}</button>
       </div>
 
       <div class="play-bar">
@@ -1114,6 +1162,8 @@ export function initLab(root: HTMLElement): void {
     inspectorEl.querySelector('#btn-open-tensor')?.addEventListener('click', () => {
       if (selectedNode) openTensorModal(selectedNode);
     });
+    inspectorEl.querySelector('#btn-toggle-weights')?.addEventListener('click', () => toggleWeights());
+    inspectorEl.querySelector('#btn-toggle-multihead')?.addEventListener('click', () => toggleMultiHead());
     inspectorEl.querySelectorAll<HTMLElement>('.step-item').forEach((li) => {
       li.addEventListener('click', () => {
         stopLayerPlaying();
@@ -1209,8 +1259,27 @@ export function initLab(root: HTMLElement): void {
       autoPlay,
       pausedRun,
       progress: layout.total ? cursor / layout.total : 0,
+      showWeights,
+      multiHead,
     }),
+    toggleWeights: () => toggleWeights(),
+    toggleMultiHead: () => toggleMultiHead(),
+    getLayerInfo: () =>
+      currentLayerGraphObj
+        ? {
+            weightCount: currentLayerGraphObj.getWeightCount(),
+            weightsVisible: currentLayerGraphObj.isWeightsVisible(),
+            multiHeadVisible: currentLayerGraphObj.isMultiHeadVisible(),
+          }
+        : null,
     getCamera: () => ({ pos: scene.camera.position.toArray(), target: scene.controls.target.toArray() }),
+    getStages: () => (scene.getOverview()?.stages ?? []).map((s) => ({ id: s.id, z: s.z })),
+    getTweening: () => Boolean((scene as unknown as { tween?: unknown }).tween),
+    getSceneDbg: () => (scene as unknown as { dbg?: unknown }).dbg,
+    getTweenInfo: () => {
+      const tw = (scene as unknown as { tween?: { t: number; dur: number; fromPos: { toArray(): number[] }; toPos: { toArray(): number[] } } }).tween;
+      return tw ? { t: tw.t, dur: tw.dur, from: tw.fromPos.toArray(), to: tw.toPos.toArray() } : null;
+    },
   };
 
   // ---------------- boot ----------------

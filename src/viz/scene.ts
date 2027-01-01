@@ -5,10 +5,11 @@ import type { LayerGraph } from './layerGraph';
 import type { AlgoView } from './algoView';
 
 export interface PickEvent {
-  kind: 'layer' | 'stage' | 'node';
+  kind: 'layer' | 'stage' | 'node' | 'weight';
   layerIndex?: number;
   stageId?: string;
   nodeId?: string;
+  symbol?: string;
 }
 
 export interface SceneCallbacks {
@@ -284,8 +285,9 @@ export class Stage3D {
     } else if (this.mode === 'layer' && this.layerGraph) {
       const hits = this.raycaster.intersectObjects(this.layerGraph.pickTargets, false);
       if (hits.length > 0) {
-        const nodeId = hits[0].object.userData?.nodeId as string | undefined;
-        if (nodeId) this.callbacks.onPick?.({ kind: 'node', nodeId });
+        const data = hits[0].object.userData as { nodeId?: string; weightSymbol?: string };
+        if (data.nodeId) this.callbacks.onPick?.({ kind: 'node', nodeId: data.nodeId });
+        else if (data.weightSymbol) this.callbacks.onPick?.({ kind: 'weight', symbol: data.weightSymbol });
       }
     }
   };
@@ -293,8 +295,10 @@ export class Stage3D {
   private animate = (): void => {
     if (this.disposed) return;
     this.raf = requestAnimationFrame(this.animate);
-    const dt = Math.min(0.05, this.clock.getDelta());
+    const rawDt = this.clock.getDelta();
+    const dt = Math.min(0.05, rawDt);
     const elapsed = this.clock.elapsedTime;
+    (this as unknown as { dbg?: unknown }).dbg = { frames: (((this as unknown as { dbg?: { frames: number } }).dbg?.frames) ?? 0) + 1, rawDt, dt, elapsed };
 
     if (this.tween) {
       const tw = this.tween;

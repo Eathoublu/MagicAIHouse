@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { LayerGraphSpec, ModelPreset } from '../model/architectures';
 import type { RunResult } from '../model/types';
 import { disposeObject, drawBarChart, drawHeatmap, drawText, makeCanvas, makeLabelSprite } from './textures';
+import { Rng } from '../model/rng';
 
 const SLAB_W = 24;
 const SLAB_H = 8.4;
@@ -131,6 +132,74 @@ export class Overview {
       this.spineGroup.add(p);
     }
     this.layerStates = new Array(n).fill('pending');
+    this.drawSyntheticTail();
+  }
+
+  /** 为大模型预设 / 未运行前绘制尾部各阶段的示意可视化（Toy 运行后会被真实数据覆盖） */
+  drawSyntheticTail(): void {
+    const rng = new Rng((this.preset.seed * 7919 + 17) >>> 0);
+    const T = 16;
+    const d = Math.min(this.preset.dims.d, 32);
+    const cands = ['的', '模型', '原理', '学习', 'AI', '词', '层', '向量'].slice(0, 8);
+    const logits = [2.6, 2.2, 1.8, 1.4, 1.0, 0.6, 0.3, 0.0];
+    const max = Math.max(...logits);
+    const exps = logits.map((z) => Math.exp(z - max));
+    const sum = exps.reduce((a, b) => a + b, 0);
+    const probs = exps.map((e) => e / sum);
+    const sampleIdx = 0;
+    for (const slab of this.slabs) {
+      if (slab.layerIndex !== undefined) continue;
+      if (slab.id === 'embed' || slab.stageId === 'final') {
+        const data = new Float32Array(d * T);
+        for (let i = 0; i < data.length; i++) data[i] = rng.normal() * 0.5;
+        drawHeatmap(slab.canvas, d, T, data, 1.6);
+        slab.texture.needsUpdate = true;
+      } else if (slab.stageId === 'logits') {
+        drawBarChart(slab.canvas, 'Logits（原始分数）', cands.map((c, i) => ({ label: c, value: Math.abs(logits[i]) / 2.6 })), '#60a5fa');
+        slab.texture.needsUpdate = true;
+      } else if (slab.stageId === 'temperature') {
+        drawBarChart(slab.canvas, 'z / T（Temperature 缩放后）', cands.map((c, i) => ({ label: c, value: Math.max(0, logits[i]) / 2.6 })), '#fbbf24');
+        slab.texture.needsUpdate = true;
+      } else if (slab.stageId === 'topk') {
+        drawBarChart(slab.canvas, 'Top-K 截断（保留前 6）', cands.slice(0, 6).map((c, i) => ({ label: c, value: probs[i] })), '#a78bfa');
+        slab.texture.needsUpdate = true;
+      } else if (slab.stageId === 'softmax') {
+        drawBarChart(slab.canvas, 'Softmax 概率 Σp=1（示意）', cands.map((c, i) => ({ label: c, value: probs[i] })), '#f472b6');
+        slab.texture.needsUpdate = true;
+      } else if (slab.stageId === 'sample') {
+        const ctx = slab.canvas.getContext('2d')!;
+        ctx.clearRect(0, 0, HEAT_W, HEAT_H);
+        ctx.fillStyle = '#070b14';
+        ctx.fillRect(0, 0, HEAT_W, HEAT_H);
+        ctx.fillStyle = '#f472b6';
+        ctx.font = '700 30px ui-sans-serif, system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('Sample：按概率抽中的 id（示意）', HEAT_W / 2, 80);
+        ctx.fillStyle = '#fdf2f8';
+        ctx.font = '800 84px ui-sans-serif, system-ui, sans-serif';
+        ctx.fillText(`id ${100 + sampleIdx}`, HEAT_W / 2, 190);
+        ctx.fillStyle = 'rgba(148,163,184,0.9)';
+        ctx.font = '500 24px ui-monospace, monospace';
+        ctx.fillText('切到 Toy-64 可看真实采样数值', HEAT_W / 2, 276);
+        slab.texture.needsUpdate = true;
+      } else if (slab.stageId === 'lookup') {
+        const ctx = slab.canvas.getContext('2d')!;
+        ctx.clearRect(0, 0, HEAT_W, HEAT_H);
+        ctx.fillStyle = '#070b14';
+        ctx.fillRect(0, 0, HEAT_W, HEAT_H);
+        ctx.fillStyle = '#f472b6';
+        ctx.font = '700 30px ui-sans-serif, system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('Vocab Lookup · 下一个 Token（示意）', HEAT_W / 2, 80);
+        ctx.fillStyle = '#fdf2f8';
+        ctx.font = '800 92px ui-sans-serif, system-ui, sans-serif';
+        ctx.fillText(cands[sampleIdx], HEAT_W / 2, 190);
+        ctx.fillStyle = 'rgba(148,163,184,0.9)';
+        ctx.font = '500 24px ui-monospace, monospace';
+        ctx.fillText(`vocab[${100 + sampleIdx}] → 接入下一轮输入`, HEAT_W / 2, 276);
+        slab.texture.needsUpdate = true;
+      }
+    }
   }
 
   private layerCardText(i: number, kind: string, label: string): { title: string; sub: string; bottom: string } {
@@ -377,9 +446,11 @@ export class Overview {
       const active = st === 'active';
       const pending = st === 'pending';
       const hiddenByFocus = this.focusStageId !== null && slab.stageId !== this.focusStageId;
-      slab.panelMat.opacity = hiddenByFocus ? 0.05 : pending ? 0.3 : 1;
-      slab.borderMat.opacity = hiddenByFocus ? 0.06 : pending ? 0.25 : 0.9;
-      if (slab.labelMat) slab.labelMat.opacity = hiddenByFocus ? 0.05 : pending ? 0.3 : 1;
+      // 聚焦某阶段时直接隐藏其他 slab（而不是半透明），避免遮挡/发黑
+      slab.group.visible = !hiddenByFocus;
+      slab.panelMat.opacity = pending ? 0.3 : 1;
+      slab.borderMat.opacity = pending ? 0.25 : 0.9;
+      if (slab.labelMat) slab.labelMat.opacity = pending ? 0.3 : 1;
       slab.ring.visible = active && !hiddenByFocus;
       slab.ringMat.opacity = active && !hiddenByFocus ? 0.9 : 0;
     }
