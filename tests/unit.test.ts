@@ -257,14 +257,19 @@ describe('model presets & layer graphs', () => {
   it('architecture-specific ops and shapes appear', () => {
     const T = 12;
     const gpt2 = getPreset('gpt2').layerGraph('dense', T);
-    expect(gpt2.nodes.find((n) => n.id === 'Q')?.shape).toBe(`${T} × ${768}`);
+    expect(gpt2.nodes.find((n) => n.id === 'Q')?.shape).toBe(`${T} × ${768} (T × H × d_head = ${T} × 12 × 64)`);
+    expect(gpt2.steps.some((x) => x.id === 'split_heads')).toBe(true);
+    expect(gpt2.steps.some((x) => x.id === 'merge_heads')).toBe(true);
+    expect(gpt2.nodes.find((n) => n.id === 'Qh')?.shape).toBe(`12 × ${T} × 64`);
+    expect(gpt2.nodes.find((n) => n.id === 'A')?.shape).toContain('H=12 个头');
     const actStep = gpt2.steps.find((s) => s.id === 'mlp_act')!;
     const actText = actStep.formulas.map((l) => l.map((p) => (typeof p === 'string' ? p : p.text)).join('')).join(' ');
     expect(actText).toContain('GELU');
 
     const qwen = getPreset('qwen25').layerGraph('dense', T);
-    expect(qwen.nodes.find((n) => n.id === 'K')?.shape).toBe(`${T} × ${4 * 128}`);
-    expect(qwen.nodes.find((n) => n.id === 'Q')?.shape).toBe(`${T} × ${28 * 128}`);
+    expect(qwen.nodes.find((n) => n.id === 'K')?.shape).toBe(`${T} × ${4 * 128} (T × H_kv × d_head = ${T} × 4 × 128)`);
+    expect(qwen.nodes.find((n) => n.id === 'Q')?.shape).toBe(`${T} × ${28 * 128} (T × H × d_head = ${T} × 28 × 128)`);
+    expect(qwen.nodes.find((n) => n.id === 'Kh')?.shape).toBe(`4 × ${T} × 128`);
     expect(qwen.steps.some((s) => s.id === 'rope')).toBe(true);
     expect(qwen.steps.some((s) => s.id === 'mlp_act')).toBe(true);
     expect(qwen.nodes.some((n) => n.id === 'G')).toBe(true);
@@ -273,6 +278,9 @@ describe('model presets & layer graphs', () => {
     expect(v3moe.nodes.find((n) => n.id === 'Ckv')?.shape).toBe(`${T} × 512`);
     expect(v3moe.steps.some((s) => s.id === 'moe_router')).toBe(true);
     expect(v3moe.steps.some((s) => s.id === 'lightning_indexer')).toBe(false);
+    expect(v3moe.steps.some((s) => s.id === 'split_heads')).toBe(true);
+    expect(v3moe.steps.some((s) => s.id === 'merge_heads')).toBe(true);
+    expect(v3moe.nodes.find((n) => n.id === 'A')?.shape).toContain('H=128 个头');
     expect(v3moe.nodes.find((n) => n.id === 'R')?.shape).toBe(`${T} × 256`);
 
     const v32moe = getPreset('deepseek-v32').layerGraph('moe_dsa', T);

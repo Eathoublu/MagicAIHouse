@@ -191,12 +191,16 @@ function buildStandardLayerGraph(dims: ModelDims, opts: StandardLayerOpts, T: nu
   const nodes: GraphNodeSpec[] = [
     { id: 'X', symbol: 'X', label: '输入残差流', shape: fmt(T, d), heat: rows, visual: 'matrix', row: 0, formula: 'x (输入)', isInput: true },
     { id: 'H1', symbol: 'H₁', label: 'Norm₁(x)', shape: fmt(T, d), heat: rows, visual: 'matrix', row: 0, formula: opts.norm === 'rmsnorm' ? 'x / √(mean(x²)+ε) ⊙ γ' : '(x−μ)/√(σ²+ε)⊙γ+β' },
-    { id: 'Q', symbol: 'Q', label: 'Query', shape: fmt(T, qDim), heat: rows, visual: 'matrix', row: 0, formula: 'Q = H₁ · W_Q' },
-    { id: 'K', symbol: 'K', label: opts.attn === 'gqa' ? `Key (${Hkv} KV 头)` : 'Key', shape: fmt(T, kvDim), heat: rows, visual: 'matrix', row: 0, formula: 'K = H₁ · W_K' },
-    { id: 'V', symbol: 'V', label: opts.attn === 'gqa' ? `Value (${Hkv} KV 头)` : 'Value', shape: fmt(T, kvDim), heat: rows, visual: 'matrix', row: 0, formula: 'V = H₁ · W_V' },
-    { id: 'A', symbol: 'A', label: 'Attention 权重矩阵', shape: fmt(H, T, T), heat: capHeat(T, T), visual: 'attention', row: 0, formula: 'softmax(QKᵀ/√d_head + mask)' },
-    { id: 'Oin', symbol: 'O', label: '各头 A·V 拼接', shape: fmt(T, qDim), heat: rows, visual: 'matrix', row: 0, formula: 'O = A · V' },
-    { id: 'AO', symbol: 'A_out', label: '输出投影 + 残差输入', shape: fmt(T, d), heat: rows, visual: 'matrix', row: 0, formula: 'A_out = O · W_O' },
+    { id: 'Q', symbol: 'Q', label: 'Query 投影', shape: `${fmt(T, qDim)} (T × H × d_head = ${T} × ${H} × ${dHead})`, heat: rows, visual: 'matrix', row: 0, formula: 'Q = H₁ · W_Q' },
+    { id: 'K', symbol: 'K', label: `Key 投影${opts.attn === 'gqa' ? ` (${Hkv} KV 头)` : ''}`, shape: `${fmt(T, kvDim)} (T × H_kv × d_head = ${T} × ${Hkv} × ${dHead})`, heat: rows, visual: 'matrix', row: 0, formula: 'K = H₁ · W_K' },
+    { id: 'V', symbol: 'V', label: `Value 投影${opts.attn === 'gqa' ? ` (${Hkv} KV 头)` : ''}`, shape: `${fmt(T, kvDim)} (T × H_kv × d_head = ${T} × ${Hkv} × ${dHead})`, heat: rows, visual: 'matrix', row: 0, formula: 'V = H₁ · W_V' },
+    { id: 'Qh', symbol: 'Q_h', label: `Query 拆成 H=${H} 个头`, shape: fmt(H, T, dHead), heat: rows, visual: 'matrix', row: 0, formula: 'Q_h [H][T][d_head]' },
+    { id: 'Kh', symbol: 'K_h', label: `Key 拆成 H_kv=${Hkv} 个头`, shape: fmt(Hkv, T, dHead), heat: rows, visual: 'matrix', row: 0, formula: 'K_h [H_kv][T][d_head]' },
+    { id: 'Vh', symbol: 'V_h', label: `Value 拆成 H_kv=${Hkv} 个头`, shape: fmt(Hkv, T, dHead), heat: rows, visual: 'matrix', row: 0, formula: 'V_h [H_kv][T][d_head]' },
+    { id: 'A', symbol: 'A', label: `注意力 A（H=${H} 张 [T×T]）`, shape: `${fmt(H, T, T)} (H=${H} 个头 × T × T)`, heat: capHeat(T, T), visual: 'attention', row: 0, formula: 'A_h = softmax(Q_h K_hᵀ/√d_head + mask)' },
+    { id: 'Oh', symbol: 'O_h', label: `各头输出 O_h`, shape: fmt(H, T, dHead), heat: rows, visual: 'matrix', row: 0, formula: 'O_h = A_h · V_h' },
+    { id: 'Oin', symbol: 'O', label: `多头拼接 O`, shape: `${fmt(T, qDim)} (T × H × d_head = ${T} × ${H} × ${dHead})`, heat: rows, visual: 'matrix', row: 0, formula: 'O = Concat_h(O_h)' },
+    { id: 'AO', symbol: 'A_out', label: `输出投影 A_out`, shape: `${fmt(T, d)} (T × d，合并回 d_model)`, heat: rows, visual: 'matrix', row: 0, formula: 'A_out = O · W_O' },
     { id: 'X1', symbol: 'X₁', label: '残差后（Attn 输出）', shape: fmt(T, d), heat: rows, visual: 'matrix', row: 0, formula: 'x₁ = x + A_out' },
     { id: 'H2', symbol: 'H₂', label: 'Norm₂(x₁)', shape: fmt(T, d), heat: rows, visual: 'matrix', row: 1, formula: 'Norm(x₁)' },
   ];
@@ -252,45 +256,75 @@ function buildStandardLayerGraph(dims: ModelDims, opts: StandardLayerOpts, T: nu
     inputs: ['H1'],
     outputs: ['Q', 'K', 'V'],
   });
-  // 3. RoPE（可选）
+  // 3. 拆分多头（reshape + 转置）：[T × H·d_head] → H 个 [T × d_head]
+  steps.push({
+    id: 'split_heads',
+    title: `拆分为多头（reshape → 转置）：1 个 [T × d] 矩阵 → H=${H} 个 [T × d_head] 矩阵`,
+    op: 'split_heads',
+    description: `头数 H=${H} 来自模型配置的 n_heads；每个头的维度 d_head = d / H = ${d} / ${H} = ${dHead}。把 Q（形状 [T × ${qDim}]）的最后一维按 [H × d_head] 重新解释：reshape 成 [T × ${H} × ${dHead}] 再转置成 [${H} × T × ${dHead}]，即 H 个平行的 [T × ${dHead}] 矩阵（每个头一份）。K/V 同理（GQA 时只有 H_kv=${Hkv} 个头）。`,
+    formulas: [
+      [S('Q', 'Q'), ' [T × (H·d_head)]  → reshape [T × H × d_head] → ', S('Qh', 'Q_h'), ` [H × T × d_head]`],
+      [S('K', 'K'), ' → ', S('Kh', 'K_h'), ` [H_kv × T × d_head] ,  `, S('V', 'V'), ' → ', S('Vh', 'V_h'), ` [H_kv × T × d_head]`],
+      [`H = n_heads = ${H}；d_head = d / H = ${d} / ${H} = ${dHead}；每头独立做后面的注意力`],
+    ],
+    inputs: ['Q', 'K', 'V'],
+    outputs: ['Qh', 'Kh', 'Vh'],
+  });
+  // 4. RoPE（可选，逐头旋转）
   if (opts.rope) {
     steps.push({
       id: 'rope',
-      title: 'RoPE 旋转位置编码',
+      title: 'RoPE 旋转位置编码（对每个头分别施加旋转）',
       op: 'rope',
-      description: '把位置信息以二维旋转的方式注入 Q/K（每对相邻维度按角度 θ_i 旋转），无需可学习位置参数。',
-      formulas: [[S('Q', 'Q̃'), ' = RoPE(', S('Q', 'Q'), ', pos) ,   ', S('K', 'K̃'), ' = RoPE(', S('K', 'K'), ', pos)']],
-      inputs: ['Q', 'K'],
-      outputs: ['Q', 'K'],
+      description: '把位置信息以二维旋转的方式注入每个头的 Q/K（每对相邻维度按角度 θ_i 旋转），无需可学习位置参数；H 个头各自旋转同样的角度。',
+      formulas: [[S('Qh', 'Q̃_h'), ' = RoPE(', S('Qh', 'Q_h'), ', pos) ,   ', S('Kh', 'K̃_h'), ' = RoPE(', S('Kh', 'K_h'), ', pos)']],
+      inputs: ['Qh', 'Kh'],
+      outputs: ['Qh', 'Kh'],
     });
   }
-  // 4. Attention scores
+  // 5. Attention scores（逐头）
   steps.push({
     id: 'attn_scores',
-    title: '注意力分数 QKᵀ → 因果掩码 → Softmax',
+    title: `逐头注意力分数 Q_h·K_hᵀ → 因果掩码 → Softmax（${H} 个头各算一份 [T×T]）`,
     op: 'attention',
-    description: '每个头内计算 Q·Kᵀ/√d_head，加因果掩码（只能看自己和之前），再按行做 Softmax 得到注意力权重 [H×T×T]。',
-    formulas: [[S('A', 'A'), ' = softmax( ', S('Q', 'Q'), ' ', S('K', 'K'), 'ᵀ / √d_head + mask )']],
-    inputs: ['Q', 'K'],
+    description: `对每个头 h ∈ {0..${H - 1}} 独立计算：Q_h·K_hᵀ/√d_head（每头 ${T}×${dHead} 与 ${T}×${dHead} 相乘得 ${T}×${T}），加因果掩码（只能看自己和之前），再按行 Softmax。H=${H} 个头堆叠起来就是张量 [${H} × ${T} × ${T}]（形状里的第一个维度 ${H} 就是头数 H，不是别的）。`,
+    formulas: [
+      [S('A', 'A'), '_h = softmax( ', S('Qh', 'Q_h'), ' ', S('Kh', 'K_h'), 'ᵀ / √d_head + mask )，h = 0,…,', String(H - 1)],
+      [`堆叠：`, S('A', 'A'), ` ∈ [H × T × T] = [${H} × ${T} × ${T}]`],
+    ],
+    inputs: ['Qh', 'Kh'],
     outputs: ['A'],
   });
-  // 5. Attention values
+  // 6. 逐头加权求和 A_h · V_h
   steps.push({
     id: 'attn_values',
-    title: '加权求和 A · V（各头拼接）',
+    title: `逐头加权求和 A_h · V_h（${H} 个头各自得到一个 [T × d_head]）`,
     op: 'matmul',
-    description: '用注意力权重对 V 加权求和，再把各头拼接成 [T × H·d_head]。',
-    formulas: [[S('Oin', 'O'), ' = ', S('A', 'A'), ' · ', S('V', 'V')]],
-    inputs: ['A', 'V'],
+    description: `每个头用自己那张 [T×T] 注意力权重对 V_h（[T × ${dHead}]）加权求和，得到该头的输出 [T × ${dHead}]；${H} 个头合起来是 [${H} × T × ${dHead}]。`,
+    formulas: [[S('Oh', 'O_h'), ' = ', S('A', 'A'), '_h · ', S('Vh', 'V_h'), `，h = 0,…,${H - 1} → [H × T × d_head] = [${H} × ${T} × ${dHead}]`]],
+    inputs: ['A', 'Vh'],
+    outputs: ['Oh'],
+  });
+  // 7. 合并多头：转置回 [T × H × d_head] 再拼接
+  steps.push({
+    id: 'merge_heads',
+    title: `合并多头（转置 → 拼接）：H=${H} 个 [T × d_head] 拼回 1 个 [T × (H·d_head)]`,
+    op: 'merge_heads',
+    description: `把 ${H} 个头的输出 [T × ${dHead}] 转置成 [T × H × d_head] 后沿最后一维拼接（concat，不是相加），得到 [T × (H·d_head)] = [${T} × ${H * dHead}]；每个 token 又变回一行向量（内容由 ${H} 个头的子向量首尾相接）。`,
+    formulas: [
+      [S('Oin', 'O'), ' = Concat_h(', S('Oh', 'O_h'), `) ∈ [T × (H·d_head)] = [${T} × ${H * dHead}]`],
+      [`即：`, S('Oh', 'O_h'), ` [${H} × T × ${dHead}] 转置为 [T × ${H} × ${dHead}]，再 reshape 成 [T × ${H * dHead}]`],
+    ],
+    inputs: ['Oh'],
     outputs: ['Oin'],
   });
-  // 6. Out proj
+  // 8. Out proj
   steps.push({
     id: 'o_proj',
-    title: '输出投影 W_O',
+    title: `输出投影 W_O：把拼接后的多头信息混合成 1 个 d=${d} 维向量`,
     op: 'linear',
-    description: '把多头拼接结果线性投影回模型维度 d（再与残差流相加）。',
-    formulas: [[S('AO', 'A_out'), ' = ', S('Oin', 'O'), ' · W_O']],
+    description: `W_O 的形状是 [${qDim} × ${d}]（${H * dHead} → ${d}）：它把拼接的 ${H} 个头子向量线性混合（跨头交换信息），输出 [T × ${d}]——这是“多头合并”的最后一步，之后每个 token 只有一个 ${d} 维向量（不是只剩 1 个头，而是各头信息已融合进 d 维），再与残差流相加。`,
+    formulas: [[S('AO', 'A_out'), ' = ', S('Oin', 'O'), ' · W_O', `，W_O: [${qDim} × ${d}] → [T × ${d}]`]],
     inputs: ['Oin'],
     outputs: ['AO'],
   });
@@ -445,9 +479,9 @@ function buildDeepSeekLayerGraph(dims: ModelDims, opts: DeepSeekLayerOpts, T: nu
     });
   }
   nodes.push(
-    { id: 'A', symbol: 'A', label: opts.dsa ? '稀疏 Attention 权重' : 'Attention 权重矩阵', shape: fmt(H, T, T), heat: capHeat(T, T), visual: 'attention', row: 0, formula: opts.dsa ? 'softmax(QKᵀ/√d + mask) over top-k' : 'softmax(QKᵀ/√d + mask)' },
-    { id: 'Oin', symbol: 'O', label: '各头 A·V 拼接', shape: fmt(T, H * vHead), heat: rows, visual: 'matrix', row: 0, formula: 'O = A · V' },
-    { id: 'AO', symbol: 'A_out', label: '输出投影', shape: fmt(T, d), heat: rows, visual: 'matrix', row: 0, formula: 'A_out = O · W_O' },
+    { id: 'A', symbol: 'A', label: `${opts.dsa ? '稀疏 ' : ''}注意力 A（H=${H} 张 [T×T]）`, shape: `${fmt(H, T, T)} (H=${H} 个头 × T × T)`, heat: capHeat(T, T), visual: 'attention', row: 0, formula: opts.dsa ? 'A_h = softmax(Q_h K_hᵀ/√d + mask) over top-k' : 'A_h = softmax(Q_h K_hᵀ/√d + mask)' },
+    { id: 'Oin', symbol: 'O', label: '多头拼接 O', shape: `${fmt(T, H * vHead)} (T × H × ${vHead})`, heat: rows, visual: 'matrix', row: 0, formula: 'O = Concat_h(O_h)' },
+    { id: 'AO', symbol: 'A_out', label: '输出投影 A_out', shape: `${fmt(T, d)} (T × d)`, heat: rows, visual: 'matrix', row: 0, formula: 'A_out = O · W_O' },
     { id: 'X1', symbol: 'X₁', label: '残差后（Attn）', shape: fmt(T, d), heat: rows, visual: 'matrix', row: 0, formula: 'x₁ = x + A_out' },
     { id: 'H2', symbol: 'H₂', label: 'RMSNorm₂', shape: fmt(T, d), heat: rows, visual: 'matrix', row: 1, formula: 'h₂ = RMSNorm(x₁)' },
   );
@@ -516,6 +550,18 @@ function buildDeepSeekLayerGraph(dims: ModelDims, opts: DeepSeekLayerOpts, T: nu
     inputs: ['H1'],
     outputs: ['Cq', 'Q'],
   });
+  steps.push({
+    id: 'split_heads',
+    title: `拆分为多头（reshape → 转置）：H=${H} 个头，每头 [T × d_head]`,
+    op: 'split_heads',
+    description: `头数 H=${H} 来自配置 n_heads；Q/K 每头 ${qHeadDim} 维、V 每头 ${vHead} 维。把 [T × (H·head_dim)] 的 Q/K/V 重新解释为 H 个平行的 [T × head_dim] 矩阵（仅 reshape/转置，无计算）。`,
+    formulas: [
+      [S('Q', 'Q'), ' [T × ', String(H * qHeadDim), `] → `, S('Q', 'Q_h'), ` [H × T × ${qHeadDim}]（H=${H} 个平行矩阵）`],
+      [S('K', 'K'), ' → ', S('K', 'K_h'), ` [H × T × ${qHeadDim}] , `, S('V', 'V'), ' → ', S('V', 'V_h'), ` [H × T × ${vHead}]`],
+    ],
+    inputs: ['Q', 'K', 'V'],
+    outputs: ['Q', 'K', 'V'],
+  });
   if (opts.dsa) {
     const idxHeads = dims.indexNHeads ?? 64;
     const idxHeadDim = dims.indexHeadDim ?? 128;
@@ -531,9 +577,9 @@ function buildDeepSeekLayerGraph(dims: ModelDims, opts: DeepSeekLayerOpts, T: nu
     });
     steps.push({
       id: 'attn_scores',
-      title: 'DSA 稀疏注意力权重（仅在 top-k 上 Softmax）',
+      title: `DSA 稀疏注意力权重（H=${H} 个头各一份 [T×T]，仅在 top-k 上 Softmax）`,
       op: 'attention',
-      description: '只在 indexer 选出的 top-k token 上计算 QKᵀ/√d 并做因果 Softmax——长上下文注意力复杂度从 O(T²) 降到 O(T·k)。',
+      description: `每个头 h 独立在 indexer 选出的 top-k token 上计算 Q_h K_hᵀ/√d 并做因果 Softmax（H=${H} 个头堆叠成 [${H} × T × T]）——长上下文注意力复杂度从 O(T²) 降到 O(T·k)。`,
       formulas: [[S('A', 'A'), ' = softmax( ', S('Q', 'Q'), ' ', S('K', 'K'), 'ᵀ / √d + mask ) · 1[', S('Idx', 'I'), ' selected]']],
       inputs: ['Q', 'K', 'Idx'],
       outputs: ['A'],
@@ -541,9 +587,9 @@ function buildDeepSeekLayerGraph(dims: ModelDims, opts: DeepSeekLayerOpts, T: nu
   } else {
     steps.push({
       id: 'attn_scores',
-      title: '注意力分数 QKᵀ → 因果掩码 → Softmax',
+      title: `逐头注意力分数 Q_h K_hᵀ → 因果掩码 → Softmax（H=${H} 个头各算一份 [T×T]）`,
       op: 'attention',
-      description: 'MLA 的注意力权重：Q（192 维/头）与 K（128+64 维/头）做点积并做因果 Softmax。',
+      description: `H=${H} 个头并行：每个头用 Q_h（${qHeadDim} 维/头）与 K_h（nope ${qkNope} + rope ${qkRope}）做点积并因果 Softmax，堆叠成 [H × T × T] = [${H} × ${T} × ${T}]（第一个维度 ${H} 就是头数 H）。`,
       formulas: [[S('A', 'A'), ' = softmax( ', S('Q', 'Q'), ' ', S('K', 'K'), 'ᵀ / √d_head + mask )']],
       inputs: ['Q', 'K'],
       outputs: ['A'],
@@ -551,34 +597,31 @@ function buildDeepSeekLayerGraph(dims: ModelDims, opts: DeepSeekLayerOpts, T: nu
   }
   steps.push({
     id: 'attn_values',
-    title: `加权求和 A·V（v_head_dim=${vHead}）`,
+    title: `逐头加权求和 A_h·V_h（v_head_dim=${vHead}，H=${H} 个头各一份）`,
     op: 'matmul',
-    description: '对 V 加权求和并把各头拼接。',
-    formulas: [[S('Oin', 'O'), ' = ', S('A', 'A'), ' · ', S('V', 'V')]],
+    description: `每个头 h 用自己那张 [T×T] 注意力权重 A_h 对 V_h [T × ${vHead}] 加权求和，得到该头输出 [T × ${vHead}]，H=${H} 个头合起来是 [H × T × ${vHead}]。`,
+    formulas: [[S('Oin', 'O'), '_h = ', S('A', 'A'), '_h · ', S('V', 'V'), `_h → H=${H} 份 [T × ${vHead}]`]],
     inputs: ['A', 'V'],
     outputs: ['Oin'],
   });
-  if (opts.dsa) {
-    steps.push({
-      id: 'o_proj',
-      title: '输出投影 W_O',
-      op: 'linear',
-      description: '把各头输出投影回 d 维。',
-      formulas: [[S('AO', 'A_out'), ' = ', S('Oin', 'O'), ' · W_O']],
-      inputs: ['Oin'],
-      outputs: ['AO'],
-    });
-  } else {
-    steps.push({
-      id: 'o_proj',
-      title: '输出投影 W_O',
-      op: 'linear',
-      description: '把各头输出投影回 d 维。',
-      formulas: [[S('AO', 'A_out'), ' = ', S('Oin', 'O'), ' · W_O']],
-      inputs: ['Oin'],
-      outputs: ['AO'],
-    });
-  }
+  steps.push({
+    id: 'merge_heads',
+    title: `合并多头：H=${H} 个 [T × v_head] 拼回 [T × (H·v_head)]`,
+    op: 'merge_heads',
+    description: `把 H=${H} 个头各自的输出 [T × ${vHead}] 转置回 [T × H × ${vHead}] 后沿特征维拼接（concat，不是相加），得到 [T × ${H * vHead}]。`,
+    formulas: [[S('Oin', 'O'), ' = Concat_h(', S('Oin', 'O_h'), `) ∈ [T × (H·v_head)] = [${T} × ${H * vHead}]`]],
+    inputs: ['Oin'],
+    outputs: ['Oin'],
+  });
+  steps.push({
+    id: 'o_proj',
+    title: `输出投影 W_O（H=${H} 头混合回 d=${d} 维）`,
+    op: 'linear',
+    description: `W_O: [${H * vHead} × ${d}] 把拼接的 ${H} 个头输出跨头混合并压回 ${d} 维（多头合并的融合步骤），之后每个 token 只有一个 ${d} 维向量进入残差流。`,
+    formulas: [[S('AO', 'A_out'), ' = ', S('Oin', 'O'), ' · W_O', ` → [T × ${d}]`]],
+    inputs: ['Oin'],
+    outputs: ['AO'],
+  });
   steps.push({
     id: 'residual1',
     title: '残差连接 ①：X₁ = X + A_out',

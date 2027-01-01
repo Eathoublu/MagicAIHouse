@@ -84,7 +84,12 @@ export function initLab(root: HTMLElement): void {
     <div class="lab" id="lab-root">
       <div id="canvas-wrap"></div>
       <button class="fab-toggle" id="btn-toggle-left" title="显示/隐藏控制台">☰</button>
-      <button class="float-ball" id="btn-multihead" title="多头模式：把 Q/K/V/注意力矩阵展开为平行的多个头（每隔一层独立计算后拼接）">🎯<span>多头</span></button>
+      <div class="float-ball" id="btn-layers-ball" title="图层控制（可拖动）：点开配置 多头模式 / 固定权重矩阵"><span class="fb-ico">🧩</span><span>图层</span></div>
+      <div class="layer-popover" id="layer-popover">
+        <div class="lp-title">图层控制 <span class="lp-sub">拖动左侧悬浮球可移动</span></div>
+        <label class="lp-row"><input type="checkbox" id="chk-multihead" /><span class="lp-name">多头模式</span><em>把 Q/K/V/注意力按头拆成 H 份平行矩阵（纵深堆叠）</em></label>
+        <label class="lp-row"><input type="checkbox" id="chk-weights" /><span class="lp-name">固定权重矩阵</span><em>橙色图层：W_Q / W_K / W_V / W_O / W₁ / W₂…（预训练后固定）</em></label>
+      </div>
       <button class="fab-toggle right-toggle" id="btn-toggle-right" title="显示/隐藏详情面板">ℹ️ 详情</button>
 
       <aside class="lab-panel left" id="lab-left">
@@ -171,6 +176,9 @@ export function initLab(root: HTMLElement): void {
   const labHint = root.querySelector('#lab-hint') as HTMLElement;
   const progressFill = root.querySelector('#progress-fill') as HTMLElement;
   const progressText = root.querySelector('#progress-text') as HTMLElement;
+  const chkMultihead = root.querySelector('#chk-multihead') as HTMLInputElement;
+  const chkWeights = root.querySelector('#chk-weights') as HTMLInputElement;
+  const layerPopover = root.querySelector('#layer-popover') as HTMLElement;
 
   // 分组下拉：模型 + 原理/算法
   const modelOpts = PRESET_ORDER.map((id) => {
@@ -852,7 +860,105 @@ export function initLab(root: HTMLElement): void {
   root.querySelector('#btn-next-layer')?.addEventListener('click', () => switchLayer(1));
   root.querySelector('#btn-toggle-left')?.addEventListener('click', () => labRoot.classList.toggle('left-collapsed'));
   root.querySelector('#btn-close-left')?.addEventListener('click', () => setLeftCollapsed(true));
-  root.querySelector('#btn-multihead')?.addEventListener('click', () => toggleMultiHead());
+  // 悬浮球：可拖动 + 点击展开图层控制面板
+  const ballEl = root.querySelector('#btn-layers-ball') as HTMLElement;
+  const BALL_POS_KEY = 'magicaihouse.layersBallPos';
+  function placeBall(x: number, y: number): void {
+    const rect = labRoot.getBoundingClientRect();
+    const bx = Math.max(8, Math.min(rect.width - 76, x));
+    const by = Math.max(64, Math.min(rect.height - 140, y));
+    ballEl.style.left = `${bx}px`;
+    ballEl.style.top = `${by}px`;
+    ballEl.style.right = 'auto';
+    ballEl.style.bottom = 'auto';
+    // 弹出面板贴着球
+    const pRect = layerPopover.getBoundingClientRect();
+    const pw = pRect.width || 248;
+    const ph = pRect.height || 150;
+    let px = bx - pw - 12;
+    if (px < 8) px = Math.min(rect.width - pw - 8, bx + 70);
+    let py = by - ph / 2 + 30;
+    py = Math.max(60, Math.min(rect.height - ph - 12, py));
+    layerPopover.style.left = `${px}px`;
+    layerPopover.style.top = `${py}px`;
+  }
+  function initBallPos(): void {
+    const rect = labRoot.getBoundingClientRect();
+    try {
+      const saved = JSON.parse(localStorage.getItem(BALL_POS_KEY) || 'null');
+      if (saved && typeof saved.x === 'number' && typeof saved.y === 'number') {
+        placeBall(saved.x, saved.y);
+        return;
+      }
+    } catch {
+      /* ignore */
+    }
+    placeBall(rect.width - 96, rect.height - 250);
+  }
+  initBallPos();
+  window.addEventListener('resize', () => {
+    if (ballEl.style.left) placeBall(parseFloat(ballEl.style.left), parseFloat(ballEl.style.top));
+  });
+
+  let ballDrag: { startX: number; startY: number; origX: number; origY: number; moved: boolean } | null = null;
+  ballEl.addEventListener('pointerdown', (ev) => {
+    ev.stopPropagation();
+    ballEl.setPointerCapture(ev.pointerId);
+    ballDrag = {
+      startX: ev.clientX,
+      startY: ev.clientY,
+      origX: parseFloat(ballEl.style.left) || 0,
+      origY: parseFloat(ballEl.style.top) || 0,
+      moved: false,
+    };
+  });
+  ballEl.addEventListener('pointermove', (ev) => {
+    if (!ballDrag) return;
+    const dx = ev.clientX - ballDrag.startX;
+    const dy = ev.clientY - ballDrag.startY;
+    if (Math.abs(dx) + Math.abs(dy) > 5) {
+      ballDrag.moved = true;
+      layerPopover.classList.remove('open');
+      ballEl.classList.remove('active');
+      placeBall(ballDrag.origX + dx, ballDrag.origY + dy);
+    }
+  });
+  const endBallDrag = (ev: PointerEvent) => {
+    if (!ballDrag) return;
+    const wasMoved = ballDrag.moved;
+    ballDrag = null;
+    try {
+      ballEl.releasePointerCapture(ev.pointerId);
+    } catch {
+      /* ignore */
+    }
+    if (wasMoved) {
+      try {
+        localStorage.setItem(BALL_POS_KEY, JSON.stringify({ x: parseFloat(ballEl.style.left), y: parseFloat(ballEl.style.top) }));
+      } catch {
+        /* ignore */
+      }
+    } else {
+      // 视为点击：展开/收起图层控制面板
+      const open = !layerPopover.classList.contains('open');
+      layerPopover.classList.toggle('open', open);
+      ballEl.classList.toggle('active', open);
+      if (open) placeBall(parseFloat(ballEl.style.left), parseFloat(ballEl.style.top));
+    }
+  };
+  ballEl.addEventListener('pointerup', endBallDrag);
+  ballEl.addEventListener('pointercancel', endBallDrag);
+  chkMultihead.addEventListener('change', () => {
+    if (chkMultihead.checked !== multiHead) toggleMultiHead();
+  });
+  chkWeights.addEventListener('change', () => {
+    if (chkWeights.checked !== showWeights) toggleWeights();
+  });
+  // 点击其他区域关闭图层面板
+  canvasWrap.addEventListener('pointerdown', () => {
+    layerPopover.classList.remove('open');
+    ballEl.classList.remove('active');
+  });
   // 手机端：点击 3D 画布收起左侧面板（避免弹开后收不回去）
   canvasWrap.addEventListener('pointerdown', () => {
     if (window.innerWidth <= 900 && !labRoot.classList.contains('left-collapsed')) setLeftCollapsed(true);
@@ -897,26 +1003,36 @@ export function initLab(root: HTMLElement): void {
 
   // ---------------- toggles: weights layer / multi-head ----------------
 
+  function syncLayerPanel(): void {
+    if (chkMultihead) chkMultihead.checked = multiHead;
+    if (chkWeights) chkWeights.checked = showWeights;
+  }
+
   function toggleWeights(): void {
     showWeights = !showWeights;
-    if (currentLayerGraphObj) {
+    syncLayerPanel();
+    if (view === 'layer' && currentLayerGraphObj) {
       currentLayerGraphObj.setShowWeights(showWeights);
-      scene.focusLayerCamera(currentLayerGraphObj, layerWorldZ);
+      // 不重置视角
+      renderInspector();
+    } else if (mode === 'model' && showWeights && view === 'overview') {
+      openLayer(0, true);
+    } else {
+      renderInspector();
     }
-    renderInspector();
   }
 
   function toggleMultiHead(): void {
     multiHead = !multiHead;
-    const ball = root.querySelector('#btn-multihead') as HTMLElement | null;
-    if (ball) ball.classList.toggle('active', multiHead);
+    syncLayerPanel();
     if (view === 'layer' && currentLayerGraphObj) {
       currentLayerGraphObj.setMultiHead(multiHead);
       // 不重置视角：保持用户当前观察机位
       renderInspector();
     } else if (mode === 'model' && multiHead) {
-      // 在整模型视角打开多头时，自动进入第 1 层展示
       openLayer(0, true);
+    } else {
+      renderInspector();
     }
   }
 
@@ -1284,6 +1400,7 @@ export function initLab(root: HTMLElement): void {
   };
 
   // ---------------- boot ----------------
+  syncLayerPanel();
   if (window.innerWidth <= 900) setLeftCollapsed(true); // 竖屏默认收起左侧控制台
   rebuildForModel();
   runFullPrefill();

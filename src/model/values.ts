@@ -88,7 +88,7 @@ function meanAttention(weights: Float32Array, H: number, T: number): Float32Arra
   return out;
 }
 
-function realNodeFull(node: GraphNodeSpec, trace: LayerTrace, T: number, d: number, dMlp: number, H: number): { rows: number; cols: number; data: Float32Array } | null {
+function realNodeFull(node: GraphNodeSpec, trace: LayerTrace, T: number, d: number, dMlp: number, H: number, kvDim: number): { rows: number; cols: number; data: Float32Array } | null {
   const fullTD = (arr: Float32Array | undefined, dim: number) => (arr ? transposeTD(arr, T, dim) : null);
   const pick = (arr: Float32Array | undefined, dim: number) => {
     if (!arr) return null;
@@ -101,11 +101,16 @@ function realNodeFull(node: GraphNodeSpec, trace: LayerTrace, T: number, d: numb
     case 'H1':
       return pick(trace.norm1, d);
     case 'Q':
+    case 'Qh':
       return pick(trace.q, d);
     case 'K':
-      return pick(trace.k, d);
+    case 'Kh':
+      return pick(trace.k, kvDim);
     case 'V':
-      return pick(trace.v, d);
+    case 'Vh':
+      return pick(trace.v, kvDim);
+    case 'Oh':
+      return pick(trace.attnPreOut, d);
     case 'A':
       return trace.attnWeights ? { rows: T, cols: T, data: meanAttention(trace.attnWeights, H, T) } : null;
     case 'Oin':
@@ -179,7 +184,7 @@ export function computeLayerValues(
     let real = false;
     let full: { rows: number; cols: number; data: Float32Array } | undefined;
     if (preset.realCompute && trace) {
-      const f = realNodeFull(node, trace, T, dims.d, dims.dFF, H);
+      const f = realNodeFull(node, trace, T, dims.d, dims.dFF, H, dims.nKvHeads * dims.dHead);
       if (f) {
         real = true;
         // f.data 为 [T × D] 行主序（或注意力 [T×T]）；转换为 [rows=特征维 × cols=T]

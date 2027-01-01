@@ -6,8 +6,8 @@ import { Rng } from '../model/rng';
 
 const NODE_W = 3.3;
 const NODE_H = 2.05;
-const STACK_GAP = 3.1;
-const ROW_Y = [7.2, -7.8];
+const STACK_GAP = 3.7;
+const ROW_Y = [8.2, -8.4];
 
 interface NodeDisp {
   spec: GraphNodeSpec;
@@ -127,7 +127,7 @@ export class LayerGraph {
     }
     let maxCol = 0;
     for (const c of colOf.values()) maxCol = Math.max(maxCol, c);
-    const COL_GAP = maxCol >= 9 ? 4.0 : 4.6;
+    const COL_GAP = maxCol >= 8 ? 4.15 : 4.7;
     const width = maxCol * COL_GAP + NODE_W + 6.5;
     const height = 28;
 
@@ -200,7 +200,7 @@ export class LayerGraph {
       const col = i % cols;
       const row = Math.floor(i / cols);
       const x = (col - (cols - 1) / 2) * spacing;
-      const y = -15.2 - row * 4.3;
+      const y = -16.2 - row * 4.3;
       const g = new THREE.Group();
       g.position.set(x, y, 0);
       const canvas = makeCanvas(256, 160);
@@ -247,7 +247,7 @@ export class LayerGraph {
     });
     // 标题
     const title = makeLabelSprite(`🔒 固定权重矩阵（橙色，预训练后不再更新，共 ${items.length} 个）`, '#fbbf24', undefined, 9.5);
-    title.sprite.position.set(0, -13.6, 0.4);
+    title.sprite.position.set(0, -14.5, 0.4);
     this.weightGroup.add(title.sprite);
     void rows;
   }
@@ -256,11 +256,13 @@ export class LayerGraph {
     const cfg = this.mhCfg;
     if (!cfg || cfg.nHeads <= 1) return;
     const headColors = ['#38bdf8', '#a78bfa', '#f472b6', '#fbbf24', '#34d399', '#f97316'];
-    const attnIds = ['Q', 'K', 'V', 'Oin', 'A'];
+    const preferred = ['Qh', 'Kh', 'Vh', 'Oh', 'A'];
+    const fallback = ['Q', 'K', 'V', 'Oin', 'A'];
+    const attnIds = preferred.every((id) => this.nodes.has(id)) ? preferred : fallback;
     for (const id of attnIds) {
       const nd = this.nodes.get(id);
       if (!nd) continue;
-      const isKV = id === 'K' || id === 'V';
+      const isKV = id === 'K' || id === 'V' || id === 'Kh' || id === 'Vh';
       const count = isKV ? cfg.nKvHeads : cfg.nHeads;
       // 纵深堆叠：同 x/y，沿 -z 逐个排开，重合在节点后面；实际有多少个头就显示多少个
       const spacing = Math.min(0.14, 2.8 / Math.max(1, count));
@@ -289,7 +291,7 @@ export class LayerGraph {
       cfg.nKvHeads < cfg.nHeads ? `GQA：K/V 只有 ${cfg.nKvHeads} 个头（${cfg.nHeads / cfg.nKvHeads} 个 Q 头共享一组）· 旋转视角可看到纵深堆叠的每一层` : '每头独立算一份 Q/K/V 和注意力矩阵，最后拼接 · 旋转视角可看到纵深堆叠的每一层',
       14,
     );
-    caption.sprite.position.set(0, 13.6, 0.8);
+    caption.sprite.position.set(0, 14.8, 0.8);
     this.multiGroup.add(caption.sprite);
   }
 

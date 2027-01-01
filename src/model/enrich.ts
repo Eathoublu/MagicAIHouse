@@ -131,11 +131,13 @@ function weightsForStep(st: GraphStepSpec, dims: ModelDims): WeightSpec[] {
 const MEANINGS: Record<string, string> = {
   norm1: '归一化把每个 token 的 d 维向量投影到稳定尺度：RMSNorm 除以均方根（不中心化），LayerNorm 做零均值+单位方差。信息论视角：去掉整体“强度/偏移”这个冗余自由度，保留方向信息，使后续点积与非线性处在一致数值区间。',
   norm2: '同一类归一化，作用在进入 FFN/MoE 之前：让 MLP 的输入分布稳定，从而其权重矩阵能对固定尺度的输入做稳定变换。',
-  qkv: '线性投影把同一隐状态映射到三个语义子空间：Q=“我在找什么”，K=“我有什么可被匹配”，V=“我提供的内容”。从信息角度这是把特征重新编码成可检索的键值对，使注意力按内容寻址（content-based addressing）。',
+  qkv: '线性投影把同一隐状态映射到三个语义子空间：Q=“我在找什么”，K=“我有什么可被匹配”，V=“我提供的内容”。此时每个 token 还是 1 个 d 维向量（形状 [T × d]），但输出列数按 H 个头的总宽排列（T × H·d_head），下一步就按 [H × d_head] 拆开。信息角度：把特征重新编码成可检索的键值对，使注意力按内容寻址。',
+  split_heads: '多头（multi-head）：头数 H 是模型的超参数 n_heads（如 4 / 12 / 28 / 64），每头维度 d_head = d / H。把 [T × (H·d_head)] 这一矩阵 reshape 为 [T × H × d_head] 再转置/切片成 H 个平行的 [T × d_head] 矩阵——只是改变张量分块的形状，没有任何计算。为什么要拆？让同一个注意力层在 H 个不同的低维子空间里学 H 种不同的关系模式（语法、指代、位置等），而不是只能学 1 种。',
+  merge_heads: '合并多头：把 H 个头的输出 [T × d_head] 转置回 [T × H × d_head] 后沿特征维拼接（concat，不是相加），得到 [T × (H·d_head)]；随后经 W_O 跨头混合并压回 d 维。信息论上：先分而治之（各头独立看不同关系），再通过拼接 + W_O 把多路信息融合回一个统一向量。',
   rope: 'RoPE 用旋转把相对位置编码进 Q/K 的内积：位置差 Δ 决定旋转角差，q_mᵀk_n 只依赖 m−n。它把位置信息以相位差注入内积，无需可学习参数，并对训练长度外的相对距离更友好。',
-  attn_scores: 'QKᵀ/√d_head 计算每对 token 的相似度；缩放 1/√d_head 使点积方差≈1（否则随 d_head 增大而爆炸）。因果 mask 把未来位置设为 −∞ 再 Softmax，防止自回归时信息泄漏。Softmax 把相似度转成概率分布 = 按相关性分配的信息通道。',
-  attn_values: '用注意力权重对 V 做凸组合（每行权重和为 1）：每个位置的新表示是其他位置内容的加权平均。信息融合视角：注意力是一个可微的软索引（soft dictionary lookup）——查询 Q 匹配键 K，取出值 V。',
-  o_proj: '输出投影 W_O 把多头拼接结果混合回 d 维：不同头学到不同关系（语法、指代、位置等），W_O 负责跨头再组合，让信息以统一残差流形式进入后续层。',
+  attn_scores: 'H 个头并行计算（形状里的第一个维度 H 就是头数）：每个头 h 用自己那份 Q_h [T×d_head] 与 K_h [T×d_head] 做点积 Q_h K_hᵀ/√d_head 得到 [T×T] 相似度；缩放 1/√d_head 使点积方差≈1，加因果 mask（未来位置 −∞）再按行 Softmax。合起来是 [H × T × T]：H 张独立的 T×T 注意力图，互不干扰。Softmax 把相似度变成概率分布 = 按相关性分配的信息通道。',
+  attn_values: '逐头加权：对每个头 h，用它的 A_h [T×T] 对 V_h [T×d_head] 做凸组合（每行权重和为 1），得到 O_h [T×d_head]；H 个头合起来 [H×T×d_head]。信息融合视角：注意力是可微的软索引（soft dictionary lookup）——查询 Q 匹配键 K，取出值 V；多头 = H 个并行的软索引器。',
+  o_proj: '输出投影 W_O（形状 [H·d_head × d]）：把拼接后的 H 个头子向量跨头混合，压回 d 维的一个上下文向量（这一步完成“多头合并”的融合部分），使其能被残差流统一承载并送往下一层。',
   residual1: '残差连接 x + f(x)：网络学习修正量而非完整映射，梯度可沿恒等路径直达浅层，缓解梯度消失；信息论上保留输入的“直通通道”，避免每层变换丢失原有信息。',
   residual2: '第二次残差加法：把 MLP/MoE 输出加回残差流，维持恒等信息通道。',
   mlp_fc1: '逐 token 升维投影（d → d_ff）：在更高维空间里线性方向更容易被非线性分离（过参数化的核技巧视角），且逐 token 意味着这里不做跨 token 交互。',
@@ -195,6 +197,16 @@ function originForNode(node: GraphNodeSpec, dims: ModelDims, T: number): string 
     case 'H1':
     case 'H2':
     case 'AO':
+      return `${common}；形状 T × d = ${T} × ${d}：W_O 把拼接的 H=${H} 个头（共 ${H * dHead} 维）跨头混合压回 ${d} 维（不是只剩 1 个头，而是合并成一个 d 维向量）`;
+    case 'Qh':
+      return `H × T × d_head = ${H} × ${T} × ${dHead}：把 Q [T × (H·d_head)] reshape 成 [T × H × d_head] 再转置，切成 H=${H} 个平行的 [T × d_head]（H = n_heads，d_head = d/H = ${d}/${H}）`;
+    case 'Kh':
+    case 'Vh':
+      return `H_kv × T × d_head = ${Hkv} × ${T} × ${dHead}：K/V 按 KV 头数 H_kv=${Hkv} 拆分（GQA 时少于 Q 头数 H=${H}，${H / Hkv} 个 Q 头共享一组 K/V），每头 [T × d_head]`;
+    case 'Oh':
+      return `H × T × d_head = ${H} × ${T} × ${dHead}：每个头用 A_h [T×T] 乘 V_h [T×d_head] 得该头输出 [T×d_head]，H=${H} 个头合起来 ${H} 份`;
+    case 'Oin':
+      return `T × (H·d_head) = ${T} × (${H} × ${dHead}) = ${T} × ${H * dHead}：把 H=${H} 个头的 [T × ${dHead}] 转置回 [T × H × ${dHead}] 后沿最后一维拼接（concat，不是相加）`;
     case 'M':
       return `${common}；形状 T × d（每个 token 一个 d 维上下文向量）`;
     case 'Q':
@@ -204,11 +216,11 @@ function originForNode(node: GraphNodeSpec, dims: ModelDims, T: number): string 
       if (Hkv !== H) return `T × (H_kv·d_head) = ${T} × (${Hkv} × ${dHead}) = ${T} × ${kvDim}；GQA：${H / Hkv} 个 Q 头共享 1 组 K/V`;
       return `T × (H·d_head) = ${T} × (${H} × ${dHead}) = ${T} × ${qDim}`;
     case 'A':
-      return `H × T × T = ${H} × ${T} × ${T}（每个头一个 T×T 的注意力权重矩阵，下三角为因果可见区域）`;
+      return `H × T × T = ${H} × ${T} × ${T}：第一个维度 H=${H} 就是头数（n_heads），每个头独立一张 T×T 注意力权重矩阵（下三角为因果可见区域）`;
     case 'Idx':
       return `T × T = ${T} × ${T}（Lightning Indexer 对每个 query 给出对历史 key 的分数，再取 top-k）`;
     case 'Oin':
-      return `T × (H·v_head) = ${T} × (${H} × ${vHead}) = ${T} × ${H * vHead}（各头 A·V 拼接）`;
+      return `T × (H·v_head) = ${T} × (${H} × ${vHead}) = ${T} × ${H * vHead}（各头 A_h·V_h 的 ${H} 个头输出拼接回来）`;
     case 'U':
     case 'Ua':
     case 'G':
