@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" font-family="ui-sans-serif, system-ui, 'PingFang SC', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#07101f"/><stop offset="1" stop-color="#100a1e"/></linearGradient>
+    <marker id="arrow2" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker>
+  </defs>
+  <rect width="1200" height="480" rx="24" fill="url(#bg2)"/>
+  <text x="48" y="56" fill="#e2e8f0" font-size="24" font-weight="700">一次 Prefill：Token 穿过每一层</text>
+  <text x="48" y="86" fill="#64748b" font-size="14">每一块是一层 [T × d_model] 的激活矩阵；层与层之间通过注意力交换信息</text>
+
+  <g font-size="13" text-anchor="middle">
+    <rect x="40" y="150" width="120" height="140" rx="14" fill="#101c33" stroke="#e2e8f0" stroke-opacity=".4"/>
+    <text x="100" y="205" fill="#e2e8f0" font-size="15" font-weight="700">Tokenize</text>
+    <text x="100" y="230" fill="#64748b">文本 → IDs</text>
+
+    <rect x="180" y="150" width="130" height="140" rx="14" fill="#0d221f" stroke="#34d399" stroke-opacity=".6"/>
+    <text x="245" y="205" fill="#6ee7b7" font-size="15" font-weight="700">Embedding</text>
+    <text x="245" y="230" fill="#64748b">[T × d] + 位置</text>
+
+    <rect x="330" y="150" width="190" height="140" rx="14" fill="#17132e" stroke="#a78bfa" stroke-opacity=".7"/>
+    <text x="425" y="180" fill="#c4b5fd" font-size="15" font-weight="700">Block 1</text>
+    <text x="425" y="206" fill="#94a3b8" font-size="12">RMSNorm → Q/K/V</text>
+    <text x="425" y="226" fill="#94a3b8" font-size="12">Causal Attention</text>
+    <text x="425" y="246" fill="#94a3b8" font-size="12">+ Residual → RMSNorm</text>
+    <text x="425" y="266" fill="#94a3b8" font-size="12">→ MLP(GELU) → + Residual</text>
+
+    <text x="560" y="226" fill="#64748b" font-size="26">→</text>
+    <text x="600" y="226" fill="#64748b" font-size="14">× N 层</text>
+
+    <rect x="640" y="150" width="190" height="140" rx="14" fill="#17132e" stroke="#fb7185" stroke-opacity=".6"/>
+    <text x="735" y="180" fill="#fda4af" font-size="15" font-weight="700">Block N</text>
+    <text x="735" y="206" fill="#94a3b8" font-size="12">Q/K/V → Attention</text>
+    <text x="735" y="226" fill="#94a3b8" font-size="12">→ Residual → MLP</text>
+    <text x="735" y="246" fill="#94a3b8" font-size="12">→ 输出残差流 [T×d]</text>
+    <text x="735" y="266" fill="#94a3b8" font-size="12">（本实验室 N = 4）</text>
+
+    <rect x="850" y="150" width="120" height="140" rx="14" fill="#0e1a30" stroke="#22d3ee" stroke-opacity=".6"/>
+    <text x="910" y="205" fill="#67e8f9" font-size="15" font-weight="700">Final Norm</text>
+    <text x="910" y="230" fill="#64748b">RMSNorm</text>
+
+    <rect x="990" y="150" width="170" height="140" rx="14" fill="#0d1a33" stroke="#60a5fa" stroke-opacity=".6"/>
+    <text x="1075" y="200" fill="#93c5fd" font-size="15" font-weight="700">Logits → Softmax</text>
+    <text x="1075" y="226" fill="#64748b">[vocab] 概率分布</text>
+    <text x="1075" y="248" fill="#f472b6" font-size="13">→ Sample 下一个词</text>
+  </g>
+
+  <g stroke="#64748b" stroke-width="2" fill="none" stroke-dasharray="0">
+    <line x1="162" y1="220" x2="178" y2="220" marker-end="url(#arrow2)"/>
+    <line x1="312" y1="220" x2="328" y2="220" marker-end="url(#arrow2)"/>
+    <line x1="832" y1="220" x2="848" y2="220" marker-end="url(#arrow2)"/>
+    <line x1="972" y1="220" x2="988" y2="220" marker-end="url(#arrow2)"/>
+  </g>
+
+  <g>
+    <rect x="40" y="336" width="1120" height="106" rx="16" fill="#0a1324" stroke="#1e3a5f"/>
+    <text x="64" y="366" fill="#94a3b8" font-size="14">层内拆开看（点击 3D 场景中的层 → 打开）：</text>
+    <text x="64" y="394" fill="#e2e8f0" font-size="15">Input [T×d] · Q · K · V [T×d] · Attention [T×T] · After-Attn 残差 · MLP Hidden [T×d_mlp] · Output [T×d]</text>
+    <text x="64" y="420" fill="#64748b" font-size="13">所有数字都是真实前向计算的结果（权重为确定性随机种子生成，可换种子复现实验）</text>
+  </g>
+</svg>
