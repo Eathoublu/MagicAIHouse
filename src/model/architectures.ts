@@ -246,12 +246,13 @@ function buildStandardLayerGraph(dims: ModelDims, opts: StandardLayerOpts, T: nu
     op: 'linear',
     description:
       opts.attn === 'gqa'
-        ? `Q 有 ${H} 个头，K/V 只有 ${Hkv} 个头（每组 ${H / Hkv} 个 Q 头共享一组 K/V），大幅减少 KV Cache。`
-        : `Q/K/V 各 ${H} 个头、每头 ${dHead} 维；Q = W_Q·h 等逐 token 线性变换。`,
+        ? `Q 有 ${H} 个头，K/V 只有 ${Hkv} 个头（每组 ${H / Hkv} 个 Q 头共享一组 K/V），大幅减少 KV Cache。W_Q 是 1 个 [${d} × ${qDim}] 矩阵，横向切成 ${H} 个头列块（每块 [${d} × ${dHead}]）；W_K/W_V 各是 [${d} × ${kvDim}] = ${Hkv} 个 KV 头列块。每个头只用自己那块列块，参数不共享，共享的是同一个输入 h。`
+        : `Q/K/V 各 ${H} 个头、每头 ${dHead} 维。注意：W_Q 是 1 个 [${d} × ${qDim}] 矩阵，但它是 ${H} 个头子矩阵横向拼接而成的 W_Q = [ W_Q⁰ | W_Q¹ | … | W_Q^${H - 1} ]（每块 [${d} × ${dHead}]）——每个头用自己的列块，参数不共享、输入 h 共享。`,
     formulas: [
       [S('Q', 'Q'), ' = ', S('H1', 'h'), ' · W_Q'],
       [S('K', 'K'), ' = ', S('H1', 'h'), ' · W_K'],
       [S('V', 'V'), ' = ', S('H1', 'h'), ' · W_V'],
+      [`W_Q = [ W_Q⁰ | W_Q¹ | … | W_Q^${H - 1} ]（1 个矩阵 = ${H} 个头列块横向拼接，每块 [${d} × ${dHead}]；H=${H} 是配置 n_heads 超参数）`],
     ],
     inputs: ['H1'],
     outputs: ['Q', 'K', 'V'],
@@ -261,10 +262,11 @@ function buildStandardLayerGraph(dims: ModelDims, opts: StandardLayerOpts, T: nu
     id: 'split_heads',
     title: `拆分为多头（reshape → 转置）：1 个 [T × d] 矩阵 → H=${H} 个 [T × d_head] 矩阵`,
     op: 'split_heads',
-    description: `头数 H=${H} 来自模型配置的 n_heads；每个头的维度 d_head = d / H = ${d} / ${H} = ${dHead}。把 Q（形状 [T × ${qDim}]）的最后一维按 [H × d_head] 重新解释：reshape 成 [T × ${H} × ${dHead}] 再转置成 [${H} × T × ${dHead}]，即 H 个平行的 [T × ${dHead}] 矩阵（每个头一份）。K/V 同理（GQA 时只有 H_kv=${Hkv} 个头）。`,
+    description: `头数 H=${H} 来自模型配置的 n_heads（手动设定的超参数，不是从数据算出来的）；每个头的维度 d_head = d / H = ${d} / ${H} = ${dHead}。注意：固定权重层只画 1 个 W_Q 不代表 ${H} 个头共用同一个矩阵——W_Q 本来就是 ${H} 个头子矩阵横向拼接的 [${d} × ${qDim}] 矩阵 = [W_Q⁰ | … | W_Q^${H - 1}]，每块 [${d} × ${dHead}]；第 h 个头的权重就是它的第 h 段列块，Q_h = X · W_Q^h。这里把 Q（形状 [T × ${qDim}]）的最后一维按 [H × d_head] 重新解释：reshape 成 [T × ${H} × ${dHead}] 再转置成 [${H} × T × ${dHead}]，即 ${H} 个平行的 [T × ${dHead}] 矩阵（每个头一份）。K/V 同理（GQA 时只有 H_kv=${Hkv} 个头）。`,
     formulas: [
       [S('Q', 'Q'), ' [T × (H·d_head)]  → reshape [T × H × d_head] → ', S('Qh', 'Q_h'), ` [H × T × d_head]`],
       [S('K', 'K'), ' → ', S('Kh', 'K_h'), ` [H_kv × T × d_head] ,  `, S('V', 'V'), ' → ', S('Vh', 'V_h'), ` [H_kv × T × d_head]`],
+      [`每头用自己的列块：Q_h = X · W_Q^h，W_Q^h = W_Q[:, h·d_head : (h+1)·d_head] ∈ [${d} × ${dHead}]（与先算 Q=X·W_Q 再拆头完全等价）`],
       [`H = n_heads = ${H}；d_head = d / H = ${d} / ${H} = ${dHead}；每头独立做后面的注意力`],
     ],
     inputs: ['Q', 'K', 'V'],
@@ -323,7 +325,7 @@ function buildStandardLayerGraph(dims: ModelDims, opts: StandardLayerOpts, T: nu
     id: 'o_proj',
     title: `输出投影 W_O：把拼接后的多头信息混合成 1 个 d=${d} 维向量`,
     op: 'linear',
-    description: `W_O 的形状是 [${qDim} × ${d}]（${H * dHead} → ${d}）：它把拼接的 ${H} 个头子向量线性混合（跨头交换信息），输出 [T × ${d}]——这是“多头合并”的最后一步，之后每个 token 只有一个 ${d} 维向量（不是只剩 1 个头，而是各头信息已融合进 d 维），再与残差流相加。`,
+    description: `W_O 的形状是 [${qDim} × ${d}]（${H * dHead} → ${d}）：它是 1 个矩阵、但可看作 ${H} 个行块纵向堆叠 [W_O⁰ ; … ; W_O^${H - 1}]（每块 [${dHead} × ${d}]），A_out = Σ_h O_h · W_O^h——每个头的输出先各自投影回 ${d} 维再相加，把 ${H} 个头子向量线性混合（跨头交换信息），输出 [T × ${d}]。这是“多头合并”的最后一步，之后每个 token 只有一个 ${d} 维向量（不是只剩 1 个头，而是各头信息已融合进 d 维），再与残差流相加。`,
     formulas: [[S('AO', 'A_out'), ' = ', S('Oin', 'O'), ' · W_O', `，W_O: [${qDim} × ${d}] → [T × ${d}]`]],
     inputs: ['Oin'],
     outputs: ['AO'],

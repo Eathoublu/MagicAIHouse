@@ -113,19 +113,205 @@ export interface LabelSprite {
   texture: THREE.CanvasTexture;
 }
 
-export function makeLabelSprite(text: string, color: string, sub?: string, scale = 4.4): LabelSprite {
-  const canvas = makeCanvas(512, 112);
-  drawText(canvas, text, { color, font: '700 40px ui-sans-serif, system-ui, sans-serif', sub });
+// ---------------------------------------------------------------------------
+// 3D 空间文字大小 / 布局疏密 全局设置（所有 3D 标签共用，可实时调节）
+// ---------------------------------------------------------------------------
+
+export const TEXT_SCALE_MIN = 0.6;
+export const TEXT_SCALE_MAX = 2.0;
+export const DENSITY_MIN = 0.75;
+export const DENSITY_MAX = 1.35;
+/** size=1 时 3D 世界里的字高（世界单位）；各标签用 size 做相对倍率 */
+const BASE_FONT_WORLD = 0.46;
+
+let textScale = 1;
+let layoutDensity = 1;
+const textSprites = new Set<THREE.Sprite>();
+
+export function getTextScale(): number {
+  return textScale;
+}
+export function setTextScale(v: number): number {
+  const n = Number.isFinite(v) ? v : 1;
+  textScale = Math.max(TEXT_SCALE_MIN, Math.min(TEXT_SCALE_MAX, Math.round(n * 100) / 100));
+  for (const sp of textSprites) applySpriteScale(sp);
+  return textScale;
+}
+export function getDensity(): number {
+  return layoutDensity;
+}
+export function setDensity(v: number): number {
+  const n = Number.isFinite(v) ? v : 1;
+  layoutDensity = Math.max(DENSITY_MIN, Math.min(DENSITY_MAX, Math.round(n * 100) / 100));
+  return layoutDensity;
+}
+export function getRegisteredTextSpriteCount(): number {
+  return textSprites.size;
+}
+export function getTextSpriteDebug(): { count: number; sampleScale: [number, number] | null } {
+  const first = textSprites.values().next().value as THREE.Sprite | undefined;
+  return { count: textSprites.size, sampleScale: first ? [first.scale.x, first.scale.y] : null };
+}
+
+function applySpriteScale(sprite: THREE.Sprite): void {
+  const base = sprite.userData?.textBase as { w: number; h: number } | undefined;
+  if (!base) return;
+  sprite.scale.set(base.w * textScale, base.h * textScale, 1);
+  const anchor = sprite.userData?.textAnchor as { baseY: number; gap: number; dir: 1 | -1 } | undefined;
+  if (anchor) sprite.position.y = anchor.baseY + anchor.dir * (anchor.gap + (base.h * textScale) / 2);
+}
+
+export function registerTextSprite(sprite: THREE.Sprite, baseW: number, baseH: number): void {
+  sprite.userData = { ...(sprite.userData ?? {}), textBase: { w: baseW, h: baseH } };
+  textSprites.add(sprite);
+  applySpriteScale(sprite);
+}
+
+/** 给文字精灵设锚点：按当前字号自动把精灵贴在 anchor 的一侧，字号变化时不会压到物体上 */
+export function anchorTextSprite(sprite: THREE.Sprite, baseY: number, gap: number, dir: 1 | -1): void {
+  sprite.userData = { ...(sprite.userData ?? {}), textAnchor: { baseY, gap, dir } };
+  applySpriteScale(sprite);
+}
+
+const SANS_STACK = 'ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+const MONO_STACK = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+
+let measureCtx: CanvasRenderingContext2D | null = null;
+function getMeasureCtx(): CanvasRenderingContext2D {
+  if (!measureCtx) measureCtx = makeCanvas(8, 8).getContext('2d')!;
+  return measureCtx;
+}
+
+function wrapText(ctx: CanvasRenderingContext2D, text: string, font: string, maxW: number): string[] {
+  ctx.font = font;
+  const out: string[] = [];
+  for (const raw of text.split('\n')) {
+    if (!raw) {
+      out.push('');
+      continue;
+    }
+    const tokens = raw.match(/[\u2e80-\u9fff\uff00-\uffef]|[^\s\u2e80-\u9fff\uff00-\uffef]+\s*|\s+/g) ?? [raw];
+    let cur = '';
+    for (const tk of tokens) {
+      const test = cur + tk;
+      if (cur && ctx.measureText(test).width > maxW) {
+        out.push(cur.trimEnd());
+        cur = tk.trimStart();
+      } else {
+        cur = test;
+      }
+    }
+    if (cur.trim().length) out.push(cur.trimEnd());
+  }
+  return out.length ? out : [''];
+}
+
+export interface SpriteLine {
+  text: string;
+  color?: string;
+  px?: number;
+  mono?: boolean;
+  weight?: number;
+}
+
+export interface MultiLineSpriteOpts {
+  size?: number;
+  maxWidthPx?: number;
+  padX?: number;
+  padY?: number;
+  bg?: string;
+  border?: string;
+  radius?: number;
+}
+
+/** 多行文字精灵：按实测文字宽度生成画布（不拉伸），统一以「字号倍率 size」决定世界里字高 */
+export function makeMultiLineSprite(lines: SpriteLine[], opts: MultiLineSpriteOpts = {}): LabelSprite {
+  const size = opts.size ?? 1;
+  const maxWidthPx = opts.maxWidthPx ?? 1400;
+  const padX = opts.padX ?? 14;
+  const padY = opts.padY ?? 8;
+  const ctx = getMeasureCtx();
+  const prepared = lines.map((l) => {
+    const px = l.px ?? 48;
+    const font = `${l.weight ?? 700} ${px}px ${l.mono ? MONO_STACK : SANS_STACK}`;
+    ctx.font = font;
+    const wrapped = wrapText(ctx, l.text, font, maxWidthPx);
+    const widths = wrapped.map((t) => Math.ceil(ctx.measureText(t).width));
+    return { color: l.color ?? '#e2e8f0', px, font, wrapped, widths, lineH: Math.ceil(px * 1.3) };
+  });
+  const maxW = Math.max(40, ...prepared.flatMap((p) => p.widths));
+  const canvasW = Math.max(64, Math.min(2048, maxW + padX * 2));
+  const totalH = prepared.reduce((a, p) => a + p.lineH * p.wrapped.length, 0);
+  const canvasH = Math.max(48, Math.ceil(totalH + padY * 2));
+  const canvas = makeCanvas(canvasW, canvasH);
+  const c = canvas.getContext('2d')!;
+  c.clearRect(0, 0, canvasW, canvasH);
+  if (opts.bg || opts.border) {
+    const r = opts.radius ?? 22;
+    if (opts.bg) {
+      c.fillStyle = opts.bg;
+      c.beginPath();
+      c.roundRect(2, 2, canvasW - 4, canvasH - 4, r);
+      c.fill();
+    }
+    if (opts.border) {
+      c.strokeStyle = opts.border;
+      c.lineWidth = 3;
+      c.beginPath();
+      c.roundRect(3, 3, canvasW - 6, canvasH - 6, r);
+      c.stroke();
+    }
+  }
+  c.textAlign = 'center';
+  c.textBaseline = 'middle';
+  let y = padY;
+  for (const p of prepared) {
+    c.fillStyle = p.color;
+    c.font = p.font;
+    for (let i = 0; i < p.wrapped.length; i++) {
+      c.fillText(p.wrapped[i], canvasW / 2, y + p.lineH * (i + 0.5), canvasW - padX * 2);
+    }
+    y += p.lineH * p.wrapped.length;
+  }
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   const mat = new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false });
   const sprite = new THREE.Sprite(mat);
-  sprite.scale.set(scale, scale * 0.22, 1);
+  const refPx = prepared[0]?.px ?? 48;
+  const worldFontH = BASE_FONT_WORLD * size;
+  const baseH = (worldFontH * canvasH) / refPx;
+  const baseW = baseH * (canvasW / canvasH);
+  registerTextSprite(sprite, baseW, baseH);
   return { sprite, canvas, texture };
+}
+
+export interface TextSpriteOpts {
+  color?: string;
+  sub?: string;
+  subColor?: string;
+  weight?: number;
+  mono?: boolean;
+  size?: number;
+  maxWidthPx?: number;
+  bg?: string;
+  border?: string;
+  radius?: number;
+}
+
+export function makeTextSprite(text: string, opts: TextSpriteOpts = {}): LabelSprite {
+  const lines: SpriteLine[] = [{ text, color: opts.color ?? '#e2e8f0', px: 48, mono: opts.mono, weight: opts.weight ?? 700 }];
+  if (opts.sub) lines.push({ text: opts.sub, color: opts.subColor ?? 'rgba(148,163,184,0.95)', px: 28, mono: true, weight: 500 });
+  return makeMultiLineSprite(lines, { size: opts.size, maxWidthPx: opts.maxWidthPx, bg: opts.bg, border: opts.border, radius: opts.radius });
+}
+
+/** 兼容旧调用：size 现在是相对字号倍率（1 ≈ 0.46 世界单位的字高），不再直接是精灵宽度 */
+export function makeLabelSprite(text: string, color: string, sub?: string, size = 1, opts: { maxWidthPx?: number } = {}): LabelSprite {
+  return makeTextSprite(text, { color, sub, size, maxWidthPx: opts.maxWidthPx });
 }
 
 export function disposeObject(root: THREE.Object3D): void {
   root.traverse((o) => {
+    if ((o as THREE.Sprite).isSprite) textSprites.delete(o as THREE.Sprite);
     const anyO = o as unknown as { geometry?: THREE.BufferGeometry; material?: THREE.Material | THREE.Material[] };
     if (anyO.geometry) anyO.geometry.dispose();
     const mats = Array.isArray(anyO.material) ? anyO.material : anyO.material ? [anyO.material] : [];

@@ -8,6 +8,7 @@ import { computeLayerValues, resampleTD } from '../src/model/values';
 import { buildGlossary } from '../src/model/enrich';
 import { SAMPLING_STEPS } from '../src/model/sampling';
 import { ALGOS, getAlgo } from '../src/model/algos';
+import { headBlocksForWeight, supNum } from '../src/model/multihead';
 
 describe('tokenizer', () => {
   const tk = createTokenizer();
@@ -325,5 +326,46 @@ describe('layer node values', () => {
     const out = resampleTD(data, 10, 64, 4, 5);
     expect(out.length).toBe(20);
     expect(out[0]).toBe(1.5);
+  });
+});
+
+
+describe('multi-head weight partition (W_Q / W_K / W_V / W_O)', () => {
+  it('toy W_Q = 1 matrix [64×64] = 4 head column-blocks [64×16]', () => {
+    const p = getPreset('toy');
+    const cfg = { nHeads: p.dims.nHeads, nKvHeads: p.dims.nKvHeads, dModel: p.dims.d, dHead: p.dims.dHead };
+    const wq = headBlocksForWeight('W_Q', cfg)!;
+    expect(wq.matrixShape).toBe('64 × 64');
+    expect(wq.axis).toBe('columns');
+    expect(wq.blocks.length).toBe(4);
+    expect(wq.blocks.map((b) => b.label)).toEqual(['W_Q⁰', 'W_Q¹', 'W_Q²', 'W_Q³']);
+    for (const b of wq.blocks) expect(b.shape).toBe('64 × 16');
+    expect(wq.note).toContain('参数不共享');
+    const wo = headBlocksForWeight('W_O', cfg)!;
+    expect(wo.axis).toBe('rows');
+    expect(wo.matrixShape).toBe('64 × 64');
+    expect(wo.blocks.length).toBe(4);
+    expect(wo.blocks[0].shape).toBe('16 × 64');
+    expect(wo.note).toContain('Σ_h');
+  });
+
+  it('GQA qwen2.5: W_K/W_V have 4 KV blocks shared by groups of 7 Q heads', () => {
+    const p = getPreset('qwen25');
+    const cfg = { nHeads: p.dims.nHeads, nKvHeads: p.dims.nKvHeads, dModel: p.dims.d, dHead: p.dims.dHead };
+    const wk = headBlocksForWeight('W_K', cfg)!;
+    expect(wk.matrixShape).toBe('3584 × 512');
+    expect(wk.blocks.length).toBe(4);
+    expect(wk.blocks[0].shape).toBe('3584 × 128');
+    expect(wk.blocks[0].qHeads).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(wk.blocks[1].qHeads).toEqual([7, 8, 9, 10, 11, 12, 13]);
+    expect(wk.note).toContain('GQA');
+    expect(wk.note).toContain('每 7 个 Q 头共享 1 个 KV 头');
+  });
+
+  it('returns null for non-attention weights and non-standard symbols', () => {
+    const cfg = { nHeads: 4, nKvHeads: 4, dModel: 64, dHead: 16 };
+    expect(headBlocksForWeight('W_1', cfg)).toBeNull();
+    expect(headBlocksForWeight('W_DKV', cfg)).toBeNull();
+    expect(supNum(12)).toBe('¹²');
   });
 });

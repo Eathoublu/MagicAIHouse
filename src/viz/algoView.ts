@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import type { AlgoSpec } from '../model/algos';
 import { Rng } from '../model/rng';
 import { divergingRgb } from './colors';
-import { disposeObject, drawHeatmap, drawText, makeCanvas, makeLabelSprite } from './textures';
+import { disposeObject, drawHeatmap, drawText, makeCanvas, makeLabelSprite, makeTextSprite } from './textures';
 
 /** 独立算法的 3D 场景（可重建；参数变化时由 lab 重新 build） */
 export class AlgoView {
@@ -17,8 +17,8 @@ export class AlgoView {
     this.build();
   }
 
-  private addLabel(text: string, color: string, x: number, y: number, scale = 5.2): void {
-    const lbl = makeLabelSprite(text, color, undefined, scale);
+  private addLabel(text: string, color: string, x: number, y: number, size = 1.0): void {
+    const lbl = makeLabelSprite(text, color, undefined, size, { maxWidthPx: 1200 });
     lbl.sprite.position.set(x, y, 0.6);
     this.group.add(lbl.sprite);
   }
@@ -80,14 +80,12 @@ export class AlgoView {
     const xs: number[] = Array.from({ length: n }, () => rng.normal() * 2.2);
     const rms = Math.sqrt(xs.reduce((a, b) => a + b * b, 0) / n + 1e-5);
     const ys = xs.map((x) => x / rms);
-    this.addLabel('输入 x（动态激活，长度 d）', '#7dd3fc', -10, 7.2, 6.2);
+    this.addLabel('输入 x（动态激活，长度 d）', '#7dd3fc', -10, 7.2, 1.15);
     this.addBars(xs, -15, -1, 0.95, 1.3);
-    this.addLabel('RMSNorm(x) · γ（归一化后）', '#fbbf24', 10, 7.2, 6.2);
+    this.addLabel('RMSNorm(x) · γ（归一化后）', '#fbbf24', 10, 7.2, 1.15);
     this.addBars(ys, 5, -1, 0.95, 1.3, (_i, v) => (v >= 0 ? '#fbbf24' : '#34d399'));
     const c = makeCanvas(512, 120);
     drawText(c, `RMS = ${rms.toFixed(2)}  →  每个分量 ÷ RMS（保留方向，去除整体尺度）`, { color: '#cbd5e1', font: '600 26px ui-monospace, monospace' });
-    const sprite = makeLabelSprite('', '#fff', undefined, 1);
-    sprite.sprite.visible = false;
     this.addPanelImage(c, 16, 3.6, 0, -7.5);
   }
 
@@ -101,9 +99,9 @@ export class AlgoView {
     const probs = exps.map((e) => e / sum);
     const entropy = -probs.reduce((a, p) => a + (p > 0 ? p * Math.log2(p) : 0), 0);
 
-    this.addLabel('logits z（未归一化分数，可正可负）', '#93c5fd', -8.5, 7.6, 6.2);
+    this.addLabel('logits z（未归一化分数，可正可负）', '#93c5fd', -8.5, 7.6, 1.15);
     this.addBars(logits, -15, -2, 1.45, 1.6);
-    this.addLabel(`softmax(z / T) ，T=${T.toFixed(2)}，H=${entropy.toFixed(2)} bit`, '#fcd34d', 8.5, 7.6, 6.2);
+    this.addLabel(`softmax(z / T) ，T=${T.toFixed(2)}，H=${entropy.toFixed(2)} bit`, '#fcd34d', 8.5, 7.6, 1.15);
     this.addBars(probs, 0.6, -2, 1.45, 16, (_i, v) => (v > 0.08 ? '#f59e0b' : '#38bdf8'));
     const c = makeCanvas(512, 110);
     drawText(c, `熵 H(p) = ${entropy.toFixed(2)} bit  ${T < 1 ? '（T<1 → 更尖锐、更确定）' : T > 1 ? '（T>1 → 更平坦、更随机）' : '（T=1 → 原始 softmax）'}`, { color: '#e2e8f0', font: '600 24px ui-monospace, monospace' });
@@ -166,9 +164,9 @@ export class AlgoView {
     const pts = [new THREE.Vector3(-7, 2.2, 0), new THREE.Vector3(7, 2.2, 0), new THREE.Vector3(0, 2.2, -4), new THREE.Vector3(0, 2.2, 4), new THREE.Vector3(0, 2.2, 0), new THREE.Vector3(0, 7, 0)];
     axes.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), axMat));
     this.group.add(axes);
-    this.addLabel('SwiGLU 曲面：高 = SiLU(x·W_gate) ⊙ (y·W_up) ，钳制 limit=' + limit, '#fda4af', 0, 10.2, 7.5);
-    this.addLabel('x（gate 输入）→', '#94a3b8', 6.6, 1.0, 4.2);
-    this.addLabel('y（up 输入）→', '#94a3b8', 0.2, -3.6, 4.2);
+    this.addLabel('SwiGLU 曲面：高 = SiLU(x·W_gate) ⊙ (y·W_up) ，钳制 limit=' + limit, '#fda4af', 0, 10.2, 1.2);
+    this.addLabel('x（gate 输入）→', '#94a3b8', 6.6, 1.0, 0.8);
+    this.addLabel('y（up 输入）→', '#94a3b8', 0.2, -3.6, 0.8);
   }
 
   private buildPositional(): void {
@@ -186,7 +184,7 @@ export class AlgoView {
     const canvas = makeCanvas(512, 300);
     drawHeatmap(canvas, P, D, data, 1);
     this.addPanelImage(canvas, 17, 11, 0, 2.4);
-    this.addLabel(`正弦位置编码 PE(pos, dim)，θ = ${theta.toFixed(0)}，pos 0..${P - 1}，dim 0..${D - 1}`, '#7dd3fc', 0, 9.6, 7.4);
+    this.addLabel(`正弦位置编码 PE(pos, dim)，θ = ${theta.toFixed(0)}，pos 0..${P - 1}，dim 0..${D - 1}`, '#7dd3fc', 0, 9.6, 1.15);
     const c = makeCanvas(512, 110);
     drawText(c, '不同维度 = 不同频率的 sin/cos 波 → 每个位置有唯一“相位指纹”；RoPE 用同样的旋转思想注入 Q/K', { color: '#e2e8f0', font: '600 22px ui-monospace, monospace' });
     this.addPanelImage(c, 18, 3.2, 0, -7.4);
@@ -224,7 +222,7 @@ export class AlgoView {
       r -= probs[i] / keptSum;
       if (r <= 0) break;
     }
-    this.addLabel(`候选 token 概率（T=${T.toFixed(2)}，Top-K=${k}，Top-P=${pTopP.toFixed(2)}）`, '#93c5fd', -3, 8.2, 7);
+    this.addLabel(`候选 token 概率（T=${T.toFixed(2)}，Top-K=${k}，Top-P=${pTopP.toFixed(2)}）`, '#93c5fd', -3, 8.2, 1.12);
     probs.forEach((p, i) => {
       const h = Math.max(0.12, p * 26);
       const isKept = kept.has(i);
@@ -239,20 +237,15 @@ export class AlgoView {
       );
       mesh.position.set(-14 + i * 3.1, -5 + h / 2, 0);
       this.group.add(mesh);
-      const c = makeCanvas(160, 64);
-      drawText(c, `${labels[i]} ${(p * 100).toFixed(1)}%`, { color: isKept ? '#fef3c7' : '#64748b', font: '600 24px ui-sans-serif, system-ui, sans-serif' });
-      const tex = new THREE.CanvasTexture(c);
-      tex.colorSpace = THREE.SRGBColorSpace;
-      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false }));
-      sp.scale.set(2.2, 0.88, 1);
-      sp.position.set(-14 + i * 3.1, -6.2, 0.5);
-      this.group.add(sp);
+      const sp = makeTextSprite(`${labels[i]} ${(p * 100).toFixed(1)}%`, { color: isKept ? '#fef3c7' : '#64748b', weight: 600, size: 0.62, maxWidthPx: 260 });
+      sp.sprite.position.set(-14 + i * 3.1, -6.2, 0.5);
+      this.group.add(sp.sprite);
     });
     const ball = new THREE.Mesh(new THREE.SphereGeometry(0.42, 16, 16), new THREE.MeshBasicMaterial({ color: '#fde047' }));
     const pickedH = Math.max(0.12, probs[picked] * 26);
     ball.position.set(-14 + picked * 3.1, -5 + pickedH + 1.1, 0);
     this.group.add(ball);
-    this.addLabel(`采样结果 →「${labels[picked]}」(id)`, '#fde047', 10.5, 5.6, 6);
+    this.addLabel(`采样结果 →「${labels[picked]}」(id)`, '#fde047', 10.5, 5.6, 1.05);
   }
 
   private buildDropout(): void {
@@ -282,7 +275,7 @@ export class AlgoView {
         this.group.add(mesh);
       }
     }
-    this.addLabel(`Dropout 掩码（p=${p.toFixed(2)}）：蓝=保留并 ×${scale.toFixed(2)}，红=丢弃`, '#fda4af', 0, 9.4, 7);
+    this.addLabel(`Dropout 掩码（p=${p.toFixed(2)}）：蓝=保留并 ×${scale.toFixed(2)}，红=丢弃`, '#fda4af', 0, 9.4, 1.12);
   }
 
   dispose(): void {

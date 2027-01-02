@@ -14,6 +14,8 @@ import { Overview, type LayerState } from '../viz/overview';
 import { LayerGraph } from '../viz/layerGraph';
 import { AlgoView } from '../viz/algoView';
 import { matrixStats, divergingCss } from '../viz/colors';
+import { getDensity, getTextScale, getTextSpriteDebug, setDensity, setTextScale } from '../viz/textures';
+import { supNum } from '../model/multihead';
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -43,6 +45,22 @@ interface GlobalLayout {
 
 export function initLab(root: HTMLElement): void {
   const tokenizer: Tokenizer = createTokenizer();
+  // 3D 文字大小 / 布局疏密设置（localStorage 记忆）
+  const VIEW_SETTINGS_KEY = 'magicaihouse.view3d';
+  try {
+    const saved = JSON.parse(localStorage.getItem(VIEW_SETTINGS_KEY) || 'null');
+    if (saved && typeof saved.textScale === 'number') setTextScale(saved.textScale);
+    if (saved && typeof saved.density === 'number') setDensity(saved.density);
+  } catch {
+    /* ignore */
+  }
+  function saveViewSettings(): void {
+    try {
+      localStorage.setItem(VIEW_SETTINGS_KEY, JSON.stringify({ textScale: getTextScale(), density: getDensity() }));
+    } catch {
+      /* ignore */
+    }
+  }
   let rng = new Rng((Date.now() & 0xffffffff) >>> 0);
   let preset: ModelPreset = getPreset('toy');
   let toySpec: ModelSpec = createDemoSpec({ seed: preset.seed });
@@ -86,9 +104,14 @@ export function initLab(root: HTMLElement): void {
       <button class="fab-toggle" id="btn-toggle-left" title="显示/隐藏控制台">☰</button>
       <div class="float-ball" id="btn-layers-ball" title="图层控制（可拖动）：点开配置 多头模式 / 固定权重矩阵"><span class="fb-ico">🧩</span><span>图层</span></div>
       <div class="layer-popover" id="layer-popover">
-        <div class="lp-title">图层控制 <span class="lp-sub">拖动左侧悬浮球可移动</span></div>
-        <label class="lp-row"><input type="checkbox" id="chk-multihead" /><span class="lp-name">多头模式</span><em>把 Q/K/V/注意力按头拆成 H 份平行矩阵（纵深堆叠）</em></label>
+        <div class="lp-title">图层与 3D 显示 <span class="lp-sub">拖动左侧悬浮球可移动</span></div>
+        <label class="lp-row"><input type="checkbox" id="chk-multihead" /><span class="lp-name">多头模式</span><em>把 Q/K/V/注意力按头拆开，并拆开固定权重 W_Q/W_K/W_V/W_O 的头块</em></label>
         <label class="lp-row"><input type="checkbox" id="chk-weights" /><span class="lp-name">固定权重矩阵</span><em>橙色图层：W_Q / W_K / W_V / W_O / W₁ / W₂…（预训练后固定）</em></label>
+        <div class="lp-sep"></div>
+        <div class="lp-section">3D 文字大小与疏密（可调 · 自动记忆）</div>
+        <div class="lp-slider"><label for="rng-text-scale">字号</label><input type="range" id="rng-text-scale" min="0.6" max="2.0" step="0.05" value="1" /><span id="text-scale-val">100%</span></div>
+        <div class="lp-slider"><label for="rng-density">疏密</label><input type="range" id="rng-density" min="0.75" max="1.35" step="0.05" value="1" /><span id="density-val">100%</span></div>
+        <div class="lp-hint">字号：3D 空间全部文字统一放大/缩小（含节点名、形状、权重、说明）。疏密：节点/层间距与总览标签数量（松↔紧）。松手后按新间距重排。</div>
       </div>
       <button class="fab-toggle right-toggle" id="btn-toggle-right" title="显示/隐藏详情面板">ℹ️ 详情</button>
 
@@ -179,6 +202,58 @@ export function initLab(root: HTMLElement): void {
   const chkMultihead = root.querySelector('#chk-multihead') as HTMLInputElement;
   const chkWeights = root.querySelector('#chk-weights') as HTMLInputElement;
   const layerPopover = root.querySelector('#layer-popover') as HTMLElement;
+  const rngTextScale = root.querySelector('#rng-text-scale') as HTMLInputElement;
+  const rngDensity = root.querySelector('#rng-density') as HTMLInputElement;
+  const textScaleValEl = root.querySelector('#text-scale-val') as HTMLElement;
+  const densityValEl = root.querySelector('#density-val') as HTMLElement;
+
+  function syncViewSliderUI(): void {
+    rngTextScale.value = String(getTextScale());
+    rngDensity.value = String(getDensity());
+    textScaleValEl.textContent = `${Math.round(getTextScale() * 100)}%`;
+    densityValEl.textContent = `${Math.round(getDensity() * 100)}%`;
+  }
+
+  /** 疏密变化 → 按新间距重新排版当前 3D 视图（保持当前模式与步骤） */
+  function applyLayoutRebuild(): void {
+    if (mode === 'algo') {
+      buildAlgoView();
+      return;
+    }
+    if (view === 'layer') {
+      openLayer(layerIndex, false);
+      return;
+    }
+    rebuildOverview();
+    const ov = scene.getOverview();
+    if (ov && toyResult && preset.realCompute) ov.setToyResult(toyResult);
+    refreshTokenChips();
+    updateCursorUI();
+    scene.overviewHome(false);
+  }
+
+  rngTextScale.addEventListener('input', () => {
+    const v = setTextScale(parseFloat(rngTextScale.value));
+    textScaleValEl.textContent = `${Math.round(v * 100)}%`;
+    saveViewSettings();
+  });
+  rngTextScale.addEventListener('dblclick', () => {
+    const v = setTextScale(1);
+    textScaleValEl.textContent = `${Math.round(v * 100)}%`;
+    syncViewSliderUI();
+    saveViewSettings();
+  });
+  rngDensity.addEventListener('input', () => {
+    const v = setDensity(parseFloat(rngDensity.value));
+    densityValEl.textContent = `${Math.round(v * 100)}%`;
+  });
+  rngDensity.addEventListener('change', () => {
+    setDensity(parseFloat(rngDensity.value));
+    syncViewSliderUI();
+    saveViewSettings();
+    applyLayoutRebuild();
+  });
+  syncViewSliderUI();
 
   // 分组下拉：模型 + 原理/算法
   const modelOpts = PRESET_ORDER.map((id) => {
@@ -787,6 +862,63 @@ export function initLab(root: HTMLElement): void {
     showModal('📖 符号解释（公式与形状中出现的符号）', `<div class="glossary-list">${html}</div>`);
   }
 
+  /** 多头解释弹窗：直接回答「H=4 哪来的」「为什么固定权重只有一个 W_Q」 */
+  function showMultiHeadHelp(): void {
+    const dm = preset.dims.d;
+    const H = preset.dims.nHeads;
+    const Hkv = preset.dims.nKvHeads;
+    const dh = preset.dims.dHead;
+    const qDim = H * dh;
+    const kvDim = Hkv * dh;
+    const colors = ['#38bdf8', '#a78bfa', '#f472b6', '#fbbf24', '#34d399', '#f97316', '#e879f9', '#2dd4bf'];
+    const qBlocks = Array.from({ length: Math.min(H, 8) }, (_, i) => {
+      const col = colors[i % colors.length];
+      return `<div class="mh-block" style="border-color:${col}">
+        <div class="mh-block-title" style="color:${col}">W_Q${supNum(i)}</div>
+        <div class="mh-block-shape">[ ${dm} × ${dh} ]</div>
+        <div class="mh-block-sub">第 ${i} 个头的列块<br/>Q_${i} = X · W_Q${supNum(i)}</div>
+      </div>`;
+    }).join('');
+    const kvNote =
+      Hkv < H
+        ? `<div class="mh-eq">④ GQA（本模型）：W_K / W_V 是 1 个 [${dm} × ${kvDim}] 矩阵 = <b>${Hkv} 个 KV 头列块</b>（每块 [${dm} × ${dh}]）；每 <b>${H / Hkv}</b> 个 Q 头共享 1 个 KV 头的列块（Q[0..${H / Hkv - 1}] → KV 0，Q[${H / Hkv}..${2 * (H / Hkv) - 1}] → KV 1 …）。共享只发生在同一组内。</div>`
+        : `<div class="mh-eq">④ K / V 同理：W_K、W_V 也是 1 个 [${dm} × ${H * dh}] 矩阵横向切成 <b>${H} 个列块</b>（每块 [${dm} × ${dh}]），第 h 个头用 W_K^h / W_V^h。</div>`;
+    const rows = [
+      { name: 'Toy-64（本实验室）', d: 64, h: 4, hd: 16, note: '为演示清晰手动设 4 头' },
+      { name: 'GPT-2 (124M)', d: 768, h: 12, hd: 64, note: '官方 config n_head=12' },
+      { name: 'Qwen2.5-7B', d: 3584, h: 28, hd: 128, note: 'GQA：28 Q 头 / 4 KV 头' },
+      { name: 'DeepSeek-V3', d: 7168, h: 128, hd: 192, note: 'MLA：128 头' },
+    ]
+      .map((r) => `<tr><td>${esc(r.name)}</td><td>${r.d}</td><td><b>${r.h}</b></td><td>${r.hd}</td><td>${esc(r.note)}</td></tr>`)
+      .join('');
+    showModal(
+      `🎯 多头注意力：H=${H} 怎么来？为什么固定权重只有一个 W_Q？`,
+      `
+      <div class="mh-sec"><b>① H=${H} 是手动配置的超参数（n_heads），不是算出来的</b></div>
+      <div class="kv-list">
+        <div>本预设：<b>d = ${dm}</b>，<b>n_heads = H = ${H}</b>，<b>d_head = d / H = ${dm} / ${H} = ${dh}</b>（模型配置里的三个数，设计者按经验选定）。</div>
+        <div>唯一硬约束：<b>d = H × d_head</b>（要整除）；常见做法是先定 d_head（64 或 128），再让 H = d / d_head。<b>H 不是从数据学出来的、也不是公式推出来的。</b></div>
+        <div>Toy-64 取 H=4 只是因为 d=64、d_head=16，演示时每个头的矩阵看得清；改成 H=8 每头就是 8 维——只改配置即可。</div>
+        <div>所以「为什么是 4」= 本预设配置 <code>dims.nHeads = 4</code>；真实模型各有自己的配置：</div>
+      </div>
+      <table class="mh-table"><thead><tr><th>模型</th><th>d_model</th><th>n_heads</th><th>d_head</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table>
+
+      <div class="mh-sec"><b>② 为什么固定权重只有一个 W_Q？4 个头用同一个矩阵吗？——不是共用！</b></div>
+      <div class="kv-list">
+        <div><b>不是 ${H} 个头共用同一个矩阵！</b> W_Q 是 1 个 [${dm} × ${qDim}] 大矩阵，它本身就是 ${H} 个头子矩阵横向拼接：W_Q = [ W_Q⁰ | W_Q¹ | … | W_Q${supNum(H - 1)} ]，每块 [${dm} × ${dh}]。</div>
+        <div>第 h 个头<b>只用第 h 段列块</b>：<code>Q_h = X · W_Q^h</code> → [T × ${dh}]；${H} 个头合起来就是 [T × ${H} × ${dh}]。</div>
+        <div><b>输入 X 共享、参数不共享</b>（同一份 Norm 后的隐状态送进所有头）；每个头有自己独立的参数（各自那段列块），不是共用同一个矩阵。</div>
+        <div>3D 图里把 W_Q 画成 1 个矩阵是存储/计算习惯：一次大矩阵乘 <code>Q = X · W_Q</code> 得到 [T × ${qDim}]，再 reshape/转置成 [T × ${H} × ${dh}] 拆头——与逐头算 <code>X · W_Q^h</code> <b>完全等价</b>（分块矩阵乘法）。</div>
+      </div>
+      <div class="mh-grid">${qBlocks}</div>
+      <div class="mh-eq">W_Q = [ W_Q⁰ | W_Q¹ | … | W_Q${supNum(H - 1)} ] &nbsp;&nbsp;⇒&nbsp;&nbsp; X · W_Q = [ X·W_Q⁰ | X·W_Q¹ | … | X·W_Q${supNum(H - 1)} ] = [ Q₀ | Q₁ | … | Q${supNum(H - 1)} ]</div>
+      ${kvNote}
+      <div class="mh-eq">⑤ W_O 则相反，是<b>纵向堆叠</b>：W_O = [ W_O⁰ ; … ; W_O${supNum(H - 1)} ] ∈ [${qDim} × ${dm}]，每块 [${dh} × ${dm}]；<b>A_out = Σ_h O_h · W_O^h</b>（每个头先各自投影回 ${dm} 维再相加，跨头混合后写回残差流）。</div>
+      <div class="hint" style="margin-top:10px">在实验室里验证：点「图层」悬浮球 → 勾选「多头模式」。场景顶部有同样结论的说明，底部橙色固定权重会被按头拆成彩色块（W_Q/W_K/W_V 的列块、W_O 的行块），点彩色块可看符号解释。</div>
+      `,
+    );
+  }
+
   // ---------------- events ----------------
 
   modelSelect.addEventListener('change', () => {
@@ -1241,6 +1373,7 @@ export function initLab(root: HTMLElement): void {
       <div class="layer-toggles">
         <button class="btn small ${showWeights ? 'active' : ''}" id="btn-toggle-weights">🔒 固定权重矩阵图层：${showWeights ? '显示中' : '已隐藏'}</button>
         <button class="btn small ${multiHead ? 'active' : ''}" id="btn-toggle-multihead">🎯 多头模式：${multiHead ? '开' : '关'}</button>
+        <button class="btn small" id="btn-multihead-help">❓ H=${preset.dims.nHeads} 怎么来？为什么 W_Q 只有一个？</button>
       </div>
 
       <div class="play-bar">
@@ -1280,6 +1413,7 @@ export function initLab(root: HTMLElement): void {
     });
     inspectorEl.querySelector('#btn-toggle-weights')?.addEventListener('click', () => toggleWeights());
     inspectorEl.querySelector('#btn-toggle-multihead')?.addEventListener('click', () => toggleMultiHead());
+    inspectorEl.querySelector('#btn-multihead-help')?.addEventListener('click', () => showMultiHeadHelp());
     inspectorEl.querySelectorAll<HTMLElement>('.step-item').forEach((li) => {
       li.addEventListener('click', () => {
         stopLayerPlaying();
@@ -1377,9 +1511,27 @@ export function initLab(root: HTMLElement): void {
       progress: layout.total ? cursor / layout.total : 0,
       showWeights,
       multiHead,
+      textScale: getTextScale(),
+      density: getDensity(),
     }),
     toggleWeights: () => toggleWeights(),
     toggleMultiHead: () => toggleMultiHead(),
+    openMultiHeadHelp: () => showMultiHeadHelp(),
+    getViewSettings: () => ({ textScale: getTextScale(), density: getDensity() }),
+    getTextSpriteDebug: () => getTextSpriteDebug(),
+    setTextScale: (v: number) => {
+      const s = setTextScale(v);
+      syncViewSliderUI();
+      saveViewSettings();
+      return s;
+    },
+    setDensity: (v: number) => {
+      const s = setDensity(v);
+      syncViewSliderUI();
+      saveViewSettings();
+      applyLayoutRebuild();
+      return s;
+    },
     getLayerInfo: () =>
       currentLayerGraphObj
         ? {
@@ -1387,6 +1539,7 @@ export function initLab(root: HTMLElement): void {
             weightsVisible: currentLayerGraphObj.isWeightsVisible(),
             multiHeadVisible: currentLayerGraphObj.isMultiHeadVisible(),
             multiHeadMeshCount: currentLayerGraphObj.getMultiHeadMeshCount(),
+            multiHeadWeightMeshCount: currentLayerGraphObj.getMultiHeadWeightMeshCount(),
           }
         : null,
     getCamera: () => ({ pos: scene.camera.position.toArray(), target: scene.controls.target.toArray() }),

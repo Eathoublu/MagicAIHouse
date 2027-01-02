@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { LayerGraphSpec, ModelPreset } from '../model/architectures';
 import type { RunResult } from '../model/types';
-import { disposeObject, drawBarChart, drawHeatmap, drawText, makeCanvas, makeLabelSprite } from './textures';
+import { anchorTextSprite, disposeObject, drawBarChart, drawHeatmap, drawText, getDensity, makeCanvas, makeLabelSprite } from './textures';
 import { Rng } from '../model/rng';
 
 const SLAB_W = 24;
@@ -63,8 +63,12 @@ export class Overview {
     this.preset = preset;
     this.callbacks = callbacks;
     const n = preset.dims.nLayers;
-    this.layerSpacing = n <= 6 ? 10.5 : n <= 12 ? 6.4 : n <= 30 ? 4.1 : 2.5;
-    this.layerLabelStep = n <= 6 ? 1 : n <= 12 ? 2 : n <= 30 ? 4 : 10;
+    // 布局疏密：density 同时缩放层间距与标签采样间隔（疏 → 间距大、标签少；密 → 间距小、标签多）
+    const density = getDensity();
+    const baseSpacing = n <= 6 ? 10.5 : n <= 12 ? 6.4 : n <= 30 ? 4.1 : 2.5;
+    const baseLabelStep = n <= 6 ? 1 : n <= 12 ? 2 : n <= 30 ? 4 : 10;
+    this.layerSpacing = baseSpacing * density;
+    this.layerLabelStep = Math.max(1, Math.round(baseLabelStep / density));
     this.group.add(this.tokenGroup);
     this.group.add(this.linesGroup);
     this.group.add(this.spineGroup);
@@ -93,8 +97,9 @@ export class Overview {
       stages.push({ id: `layer:${i}`, label: `Layer ${i}`, z, layerIndex: i });
     }
     const zLast = this.layerZ(n - 1);
-    const zFinal = zLast - Math.max(8, this.layerSpacing + 2.5);
-    const gap = 8.6;
+    const density = getDensity();
+    const zFinal = zLast - Math.max(8 * density, this.layerSpacing + 2.5 * density);
+    const gap = 8.6 * density;
     const tailDefs: Array<{ id: string; kind: string; title: string; sub: string }> = [
       { id: 'final', kind: 'norm', title: 'Final RMSNorm', sub: `[ T × ${preset.dims.d} ]` },
       { id: 'logits', kind: 'logits', title: 'Logits = x · lm_headᵀ', sub: `[ T × vocab ${preset.dims.vocab} ]` },
@@ -282,8 +287,9 @@ export class Overview {
     let labelMat: THREE.SpriteMaterial | undefined;
     if (layerIndex === undefined || layerIndex % this.layerLabelStep === 0 || layerIndex === this.preset.dims.nLayers - 1) {
       const labelText = layerIndex !== undefined ? `Layer ${layerIndex + 1}` : title;
-      const lbl = makeLabelSprite(labelText, color, undefined, 5.5);
-      lbl.sprite.position.set(0, SLAB_H / 2 + 1.0, 0.5);
+      const lbl = makeLabelSprite(labelText, color, undefined, 1.05, { maxWidthPx: 420 });
+      lbl.sprite.position.set(0, 0, 0.5);
+      anchorTextSprite(lbl.sprite, SLAB_H / 2 + 0.25, 0.35, 1);
       group.add(lbl.sprite);
       labelMat = lbl.sprite.material as THREE.SpriteMaterial;
     }
@@ -352,8 +358,9 @@ export class Overview {
       });
       this.linesGroup.add(new THREE.Line(geo, lineMat));
     }
-    const tokLabel = makeLabelSprite(`Tokens × ${T}`, '#e2e8f0', '输入文本 → 子词 / 字节 ID', 5.2);
-    tokLabel.sprite.position.set(0, chipH + 2.0, Z_TOKENS);
+    const tokLabel = makeLabelSprite(`Tokens × ${T}`, '#e2e8f0', '输入文本 → 子词 / 字节 ID', 1.0, { maxWidthPx: 700 });
+    tokLabel.sprite.position.set(0, 0, Z_TOKENS);
+    anchorTextSprite(tokLabel.sprite, chipH / 2, 0.55, 1);
     this.tokenGroup.add(tokLabel.sprite);
   }
 

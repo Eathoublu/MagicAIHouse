@@ -1,13 +1,22 @@
 import * as THREE from 'three';
 import type { GraphEdgeSpec, GraphNodeSpec, GraphStepSpec, LayerGraphSpec } from '../model/architectures';
 import type { NodeValues } from '../model/values';
-import { disposeObject, drawHeatmap, drawText, makeCanvas, makeLabelSprite } from './textures';
+import type { SpriteLine } from './textures';
+import {
+  anchorTextSprite,
+  disposeObject,
+  drawHeatmap,
+  getDensity,
+  makeCanvas,
+  makeLabelSprite,
+  makeMultiLineSprite,
+  makeTextSprite,
+} from './textures';
 import { Rng } from '../model/rng';
+import { headBlocksForWeight } from '../model/multihead';
 
 const NODE_W = 3.3;
 const NODE_H = 2.05;
-const STACK_GAP = 3.7;
-const ROW_Y = [8.2, -8.4];
 
 interface NodeDisp {
   spec: GraphNodeSpec;
@@ -79,6 +88,9 @@ export class LayerGraph {
   private writingNodes = new Set<string>();
   private callbacks: LayerGraphCallbacks;
   private orbitRings: THREE.Mesh[] = [];
+  private weightMinY = -14.5;
+  private multiMinY = 0;
+  private multiMaxY = 0;
 
   constructor(spec: LayerGraphSpec, values: Record<string, NodeValues>, callbacks: LayerGraphCallbacks = {}, opts: LayerGraphOptions = {}) {
     this.spec = spec;
@@ -127,7 +139,11 @@ export class LayerGraph {
     }
     let maxCol = 0;
     for (const c of colOf.values()) maxCol = Math.max(maxCol, c);
-    const COL_GAP = maxCol >= 8 ? 4.15 : 4.7;
+    // 布局疏密：由全局设置 density 统一缩放（列距 / 行距 / 堆叠距）
+    const density = getDensity();
+    const COL_GAP = (maxCol >= 8 ? 4.15 : 4.7) * density;
+    const STACK_GAP = 3.7 * density;
+    const ROW_Y = [8.2 * density, -8.4 * density];
     const width = maxCol * COL_GAP + NODE_W + 6.5;
     const height = 28;
 
@@ -190,17 +206,20 @@ export class LayerGraph {
       }
     }
     if (items.length === 0) return;
+    const density = getDensity();
     const cols = Math.min(8, items.length);
     const rows = Math.ceil(items.length / cols);
     const effWidth = Math.max(24, this.baseBounds.width - 4);
-    const spacing = Math.min(4.4, effWidth / cols);
-    const cardW = Math.min(3.0, spacing * 0.78);
-    const cardH = 1.85;
+    const spacing = Math.min(4.4 * density, effWidth / cols);
+    const cardW = Math.min(3.0 * density, spacing * 0.78);
+    const cardH = 1.85 * density;
+    const rowGap = 4.3 * density;
+    const startY = -16.2 * density;
     items.forEach((w, i) => {
       const col = i % cols;
       const row = Math.floor(i / cols);
       const x = (col - (cols - 1) / 2) * spacing;
-      const y = -16.2 - row * 4.3;
+      const y = startY - row * rowGap;
       const g = new THREE.Group();
       g.position.set(x, y, 0);
       const canvas = makeCanvas(256, 160);
@@ -221,41 +240,40 @@ export class LayerGraph {
       );
       border.position.z = 0.02;
       g.add(border);
-      const lbl = makeLabelSprite(`${w.symbol} 🔒`, '#fbbf24', undefined, Math.min(3.4, cardW * 1.15));
-      lbl.sprite.position.set(0, cardH / 2 + 0.52, 0.1);
+      const lbl = makeLabelSprite(`${w.symbol} 🔒`, '#fbbf24', undefined, 0.95, { maxWidthPx: 260 });
+      lbl.sprite.position.set(0, 0, 0.1);
+      anchorTextSprite(lbl.sprite, cardH / 2, 0.2, 1);
       g.add(lbl.sprite);
-      const sc = makeCanvas(512, 64);
-      drawText(sc, `[ ${w.shape} ] · 固定权重`, { color: '#fcd34d', font: '600 30px ui-monospace, monospace' });
-      const stex = new THREE.CanvasTexture(sc);
-      stex.colorSpace = THREE.SRGBColorSpace;
-      const ssp = new THREE.Sprite(new THREE.SpriteMaterial({ map: stex, transparent: true, depthWrite: false }));
-      ssp.scale.set(cardW * 1.5, 0.48, 1);
-      ssp.position.set(0, -cardH / 2 - 0.42, 0.1);
-      g.add(ssp);
+      const ssp = makeTextSprite(`[ ${w.shape} ] · 固定权重`, { color: '#fcd34d', mono: true, weight: 600, size: 0.66, maxWidthPx: 380 });
+      ssp.sprite.position.set(0, 0, 0.1);
+      anchorTextSprite(ssp.sprite, -cardH / 2, 0.18, -1);
+      g.add(ssp.sprite);
       // 连到对应算子输出节点（金色细管）
       const out = w.outputNodeId ? this.nodes.get(w.outputNodeId) : undefined;
       if (out) {
         const curve = new THREE.QuadraticBezierCurve3(
           new THREE.Vector3(x, y + cardH / 2 + 0.2, 0.1),
-          new THREE.Vector3((x + out.x) / 2, (y + out.y) / 2 - 1.2, 0.1),
-          new THREE.Vector3(out.x, out.y - NODE_H / 2 - 1.25, 0.1),
+          new THREE.Vector3((x + out.x) / 2, (y + out.y) / 2 - 1.2 * density, 0.1),
+          new THREE.Vector3(out.x, out.y - NODE_H / 2 - 1.25 * density, 0.1),
         );
         const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 16, 0.04, 6, false), new THREE.MeshBasicMaterial({ color: '#f59e0b', transparent: true, opacity: 0.45 }));
         this.weightGroup.add(tube);
       }
       this.weightGroup.add(g);
+      this.weightMinY = Math.min(this.weightMinY, y - cardH / 2 - 2.0);
     });
     // 标题
-    const title = makeLabelSprite(`🔒 固定权重矩阵（橙色，预训练后不再更新，共 ${items.length} 个）`, '#fbbf24', undefined, 9.5);
-    title.sprite.position.set(0, -14.5, 0.4);
+    const title = makeLabelSprite(`🔒 固定权重矩阵（橙色，预训练后不再更新，共 ${items.length} 个）`, '#fbbf24', undefined, 1.05, { maxWidthPx: 900 });
+    title.sprite.position.set(0, -14.5 * density, 0.4);
     this.weightGroup.add(title.sprite);
-    void rows;
+    this.weightMinY = Math.min(this.weightMinY, -14.5 * density - 0.6);
   }
 
   private buildMultiHeadLayer(): void {
     const cfg = this.mhCfg;
     if (!cfg || cfg.nHeads <= 1) return;
-    const headColors = ['#38bdf8', '#a78bfa', '#f472b6', '#fbbf24', '#34d399', '#f97316'];
+    const density = getDensity();
+    const headColors = ['#38bdf8', '#a78bfa', '#f472b6', '#fbbf24', '#34d399', '#f97316', '#e879f9', '#2dd4bf'];
     const preferred = ['Qh', 'Kh', 'Vh', 'Oh', 'A'];
     const fallback = ['Q', 'K', 'V', 'Oin', 'A'];
     const attnIds = preferred.every((id) => this.nodes.has(id)) ? preferred : fallback;
@@ -280,25 +298,184 @@ export class LayerGraph {
         this.multiGroup.add(border);
       }
       if (id === 'A') {
-        const lbl = makeLabelSprite(`A：${count} 个头的并行 [T × T] 注意力（纵深堆叠）`, '#7dd3fc', undefined, 5.0);
-        lbl.sprite.position.set(nd.x, nd.y - NODE_H / 2 - 2.6, 0.7);
+        const lbl = makeLabelSprite(`A：${count} 个头的并行 [T × T] 注意力（纵深堆叠）`, '#7dd3fc', undefined, 0.9, { maxWidthPx: 900 });
+        lbl.sprite.position.set(nd.x, 0, 0.7);
+        anchorTextSprite(lbl.sprite, nd.y - NODE_H / 2 - 0.3, 0.18, -1);
         this.multiGroup.add(lbl.sprite);
       }
     }
-    const caption = makeLabelSprite(
-      `🎯 多头：d=${cfg.dModel} → H=${cfg.nHeads} 头 × d_head=${cfg.dHead}（Q/K/V/注意力 各 H 份纵深堆叠，实际头数全部渲染）`,
-      '#fde047',
-      cfg.nKvHeads < cfg.nHeads ? `GQA：K/V 只有 ${cfg.nKvHeads} 个头（${cfg.nHeads / cfg.nKvHeads} 个 Q 头共享一组）· 旋转视角可看到纵深堆叠的每一层` : '每头独立算一份 Q/K/V 和注意力矩阵，最后拼接 · 旋转视角可看到纵深堆叠的每一层',
-      14,
-    );
-    caption.sprite.position.set(0, 14.8, 0.8);
+    const H = cfg.nHeads;
+    const Hkv = cfg.nKvHeads;
+    const d = cfg.dModel;
+    const dh = cfg.dHead;
+    const qDim = H * dh;
+    const kvDim = Hkv * dh;
+    // 顶部说明：直接回答「H 怎么来」「为什么固定权重只有一个 W_Q」
+    const captionLines: SpriteLine[] = [
+      { text: `🎯 多头注意力：H=${H} 个头是怎么来的？为什么固定权重只有一个 W_Q？`, px: 48, color: '#fde047', weight: 800 },
+      { text: `① H=${H} 来自模型配置 n_heads = ${H}（手动设定的超参数，不是算出来的）：本例 d=${d}、d_head = d/H = ${d}/${H} = ${dh}；Toy-64 取 4 头只是为了看得清（GPT-2=12 头、Qwen2.5=28 头、DeepSeek-V3=128 头）。`, px: 34, color: '#e2e8f0', weight: 600 },
+      { text: `② 不是 ${H} 个头共用同一个矩阵！W_Q 是 1 个 [${d} × ${H * dh}] 大矩阵 = ${H} 个头子矩阵横向拼接：W_Q = [ W_Q⁰ | W_Q¹ | … | W_Q^${H - 1} ]，每块 [${d} × ${dh}] —— 第 h 个头只用第 h 个列块：Q_h = X · W_Q^h`, px: 34, color: '#7dd3fc', weight: 600 },
+      { text: `③ 所以：${H} 个头共享的是同一个输入 X，不是权重；先算 Q = X·W_Q 再 reshape 成 [T × ${H} × ${dh}] 拆头，与逐头算 X·W_Q^h 完全等价（分块矩阵乘法）。`, px: 34, color: '#e2e8f0', weight: 600 },
+      Hkv < H
+        ? { text: `④ GQA：W_K/W_V 是 1 个 [${d} × ${kvDim}] 矩阵 = ${Hkv} 个 KV 头列块（每块 [${d} × ${dh}]）；每 ${H / Hkv} 个 Q 头共享 1 个 KV 头的列块（共享只发生在同一组内）。`, px: 34, color: '#fca5a5', weight: 600 }
+        : { text: `④ K/V 同理：W_K、W_V 同样是 1 个矩阵横向切 ${H} 个列块（每块 [${d} × ${dh}]），每个头用自己那块。`, px: 34, color: '#e2e8f0', weight: 600 },
+      { text: `⑤ W_O 相反是纵向堆叠：W_O = [ W_O⁰ ; … ; W_O^${H - 1} ] ∈ [${qDim} × ${d}]，每块 [${dh} × ${d}]；A_out = Σ_h O_h · W_O^h，把各头输出跨头混合回 d=${d} 维。`, px: 34, color: '#e2e8f0', weight: 600 },
+    ];
+    const caption = makeMultiLineSprite(captionLines, { size: 0.95, maxWidthPx: 1500, padX: 10, padY: 6 });
+    caption.sprite.position.set(0, 0, 0.8);
+    anchorTextSprite(caption.sprite, 12.8, 0.2, 1);
     this.multiGroup.add(caption.sprite);
+    this.multiMaxY = Math.max(this.multiMaxY, 12.8 + caption.sprite.scale.y + 0.5);
+    this.multiMinY = Math.min(this.multiMinY, 12.8);
+
+    // 底部：把固定权重按头拆成彩色子块（仅标准 MHA/GQA 计算图；MLA 的压缩权重不按头直切）
+    const isStandardAttn = this.nodes.has('Q') && this.nodes.has('K') && this.nodes.has('V');
+    if (!isStandardAttn) return;
+    const wanted = ['W_Q', 'W_K', 'W_V', 'W_O'];
+    const found: { symbol: string; shape: string }[] = [];
+    for (const st of this.spec.steps) {
+      for (const w of st.weights ?? []) {
+        if (wanted.includes(w.symbol) && !found.some((f) => f.symbol === w.symbol)) found.push({ symbol: w.symbol, shape: w.shape });
+      }
+    }
+    if (found.length === 0) return;
+    const secTop = Math.min(this.weightMinY, -14.5 * density) - 1.4;
+    const secTitle = makeTextSprite(`🔬 固定权重按头拆开：1 个 W_Q / W_K / W_V 矩阵 = H 个头的列块横向拼接；W_O = H 个行块纵向堆叠`, {
+      color: '#fbbf24',
+      size: 0.95,
+      weight: 700,
+      maxWidthPx: 1400,
+    });
+    secTitle.sprite.position.set(0, secTop, 0.6);
+    this.multiGroup.add(secTitle.sprite);
+    this.multiMinY = Math.min(this.multiMinY, secTop - 0.6);
+    let rowY = secTop - 1.5;
+    const cardH = 1.3 * density;
+    const maxIndividual = 12;
+    for (const w of found) {
+      const info = headBlocksForWeight(w.symbol, cfg);
+      if (!info) continue;
+      const blocks = info.blocks;
+      if (blocks.length <= maxIndividual) {
+        const cardW = Math.min(2.4 * density, 24 / blocks.length);
+        const stepX = cardW + 0.45;
+        const totalW = blocks.length * stepX - 0.45;
+        const x0 = -(totalW - cardW) / 2;
+        blocks.forEach((b, i) => {
+          const x = x0 + i * stepX;
+          const canvas = makeCanvas(128, 128);
+          const rng = new Rng((hashStr(`${w.symbol}:${i}`) + 7919) >>> 0);
+          const data = new Float32Array(64);
+          for (let k = 0; k < data.length; k++) data[k] = rng.normal() * 0.5;
+          drawHeatmap(canvas, 8, 8, data, 1.6);
+          const tex = new THREE.CanvasTexture(canvas);
+          tex.colorSpace = THREE.SRGBColorSpace;
+          const mesh = new THREE.Mesh(new THREE.PlaneGeometry(cardW, cardH), new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide }));
+          mesh.position.set(x, rowY, 0.12);
+          mesh.userData = { weightSymbol: w.symbol, mhWeightOf: w.symbol, head: i };
+          this.multiGroup.add(mesh);
+          this.pickTargets.push(mesh);
+          const border = new THREE.LineSegments(
+            new THREE.EdgesGeometry(new THREE.PlaneGeometry(cardW + 0.06, cardH + 0.06)),
+            new THREE.LineBasicMaterial({ color: headColors[i % headColors.length], transparent: true, opacity: 0.95 }),
+          );
+          border.position.set(x, rowY, 0.145);
+          this.multiGroup.add(border);
+          const hl = makeLabelSprite(b.label, headColors[i % headColors.length], undefined, 0.78, { maxWidthPx: 240 });
+          hl.sprite.position.set(x, 0, 0.4);
+          anchorTextSprite(hl.sprite, rowY + cardH / 2, 0.12, 1);
+          this.multiGroup.add(hl.sprite);
+          const sl = makeTextSprite(`[ ${b.shape} ]`, { color: '#cbd5e1', mono: true, weight: 600, size: 0.58, maxWidthPx: 240 });
+          sl.sprite.position.set(x, 0, 0.4);
+          anchorTextSprite(sl.sprite, rowY - cardH / 2, 0.1, -1);
+          this.multiGroup.add(sl.sprite);
+        });
+        const note = makeTextSprite(info.note, {
+          color: (w.symbol === 'W_K' || w.symbol === 'W_V') && Hkv < H ? '#fca5a5' : '#cbd5e1',
+          size: 0.6,
+          weight: 500,
+          maxWidthPx: 1300,
+        });
+        note.sprite.position.set(0, rowY - cardH / 2 - 1.15, 0.4);
+        this.multiGroup.add(note.sprite);
+        rowY -= 1.55 * density + (note.sprite.scale.y > 0.5 ? 0.3 : 0);
+        this.multiMinY = Math.min(this.multiMinY, rowY + 0.4);
+      } else {
+        // 头数太多（28 / 64 / 128…）：一个矩阵卡片上用彩色竖/横带示意切分
+        const canvas = makeCanvas(512, 128);
+        const rng = new Rng((hashStr(w.symbol) + 7919) >>> 0);
+        const data = new Float32Array(12 * 12);
+        for (let k = 0; k < data.length; k++) data[k] = rng.normal() * 0.5;
+        drawHeatmap(canvas, 12, 12, data, 1.6);
+        const c = canvas.getContext('2d')!;
+        const bands = Math.min(blocks.length, 32);
+        for (let i = 1; i < bands; i++) {
+          c.strokeStyle = headColors[i % headColors.length];
+          c.lineWidth = 3;
+          c.beginPath();
+          if (info.axis === 'columns') {
+            const x = 6 + ((canvas.width - 12) * i) / bands;
+            c.moveTo(x, 6);
+            c.lineTo(x, canvas.height - 6);
+          } else {
+            const y = 6 + ((canvas.height - 12) * i) / bands;
+            c.moveTo(6, y);
+            c.lineTo(canvas.width - 6, y);
+          }
+          c.stroke();
+        }
+        const tex = new THREE.CanvasTexture(canvas);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        const cardW = 9.5 * density;
+        const mesh = new THREE.Mesh(new THREE.PlaneGeometry(cardW, cardH), new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide }));
+        mesh.position.set(0, rowY, 0.12);
+        mesh.userData = { weightSymbol: w.symbol, mhWeightOf: w.symbol, head: 0 };
+        this.multiGroup.add(mesh);
+        this.pickTargets.push(mesh);
+        const border = new THREE.LineSegments(
+          new THREE.EdgesGeometry(new THREE.PlaneGeometry(cardW + 0.06, cardH + 0.06)),
+          new THREE.LineBasicMaterial({ color: '#f59e0b', transparent: true, opacity: 0.95 }),
+        );
+        border.position.set(0, rowY, 0.145);
+        this.multiGroup.add(border);
+        const lbl = makeLabelSprite(
+          `${w.symbol} [${info.matrixShape}] = ${blocks.length} 个头的${info.axis === 'columns' ? '列' : '行'}块（每块 [${blocks[0]?.shape}]）`,
+          '#fbbf24',
+          undefined,
+          0.75,
+          { maxWidthPx: 900 },
+        );
+        lbl.sprite.position.set(0, 0, 0.4);
+        anchorTextSprite(lbl.sprite, rowY + cardH / 2, 0.12, 1);
+        this.multiGroup.add(lbl.sprite);
+        const note = makeTextSprite(info.note, {
+          color: (w.symbol === 'W_K' || w.symbol === 'W_V') && Hkv < H ? '#fca5a5' : '#cbd5e1',
+          size: 0.6,
+          weight: 500,
+          maxWidthPx: 1300,
+        });
+        note.sprite.position.set(0, rowY - cardH / 2 - 1.15, 0.4);
+        this.multiGroup.add(note.sprite);
+        rowY -= 1.55 * density + (note.sprite.scale.y > 0.5 ? 0.3 : 0);
+        this.multiMinY = Math.min(this.multiMinY, rowY + 0.4);
+      }
+    }
+    const hint = makeTextSprite(`👉 点任意彩色块可看「固定权重」符号解释；旋转视角可看到多头节点的纵深堆叠`, { color: '#94a3b8', size: 0.62, weight: 500, maxWidthPx: 1200 });
+    hint.sprite.position.set(0, rowY + 0.2, 0.5);
+    this.multiGroup.add(hint.sprite);
+    this.multiMinY = Math.min(this.multiMinY, rowY - 0.4);
   }
 
   private applyLayerVisibility(): void {
     this.weightGroup.visible = this.showWeights;
     this.multiGroup.visible = this.multiHead;
-    this.bounds.height = Math.max(this.baseBounds.height, this.showWeights || this.multiHead ? 36 : 29);
+    let h = this.baseBounds.height;
+    if (this.showWeights || this.multiHead) {
+      const minY = Math.min(0, this.showWeights ? this.weightMinY : 0, this.multiHead ? this.multiMinY : 0);
+      const maxY = Math.max(0, this.multiHead ? this.multiMaxY : 0);
+      h = Math.max(h, 2 * Math.max(-minY, maxY) + 3);
+    }
+    this.bounds.height = h;
   }
 
   setShowWeights(on: boolean): void {
@@ -326,6 +503,14 @@ export class LayerGraph {
     let n = 0;
     this.multiGroup.traverse((o) => {
       if ((o as THREE.Mesh).isMesh && (o as THREE.Mesh).userData?.mhOf) n++;
+    });
+    return n;
+  }
+
+  getMultiHeadWeightMeshCount(): number {
+    let n = 0;
+    this.multiGroup.traverse((o) => {
+      if ((o as THREE.Mesh).isMesh && (o as THREE.Mesh).userData?.mhWeightOf) n++;
     });
     return n;
   }
@@ -373,30 +558,20 @@ export class LayerGraph {
     border.position.z = 0.02;
     group.add(border);
 
-    // 顶部标签：符号 + 名称
-    const label = makeLabelSprite(`${node.symbol} · ${node.label}`, color, undefined, 3.6);
-    label.sprite.position.set(0, NODE_H / 2 + 0.52, 0.1);
+    // 顶部标签：符号 + 名称（按实测文字宽度绘制，统一字高；用锚点贴合面板，字号变化不压到面板）
+    const label = makeLabelSprite(`${node.symbol} · ${node.label}`, color, undefined, 1.05, { maxWidthPx: 460 });
+    label.sprite.position.set(0, 0, 0.1);
+    anchorTextSprite(label.sprite, NODE_H / 2, 0.22, 1);
     group.add(label.sprite);
 
     // 底部标签：明确形状 + 短公式
-    const shapeCanvas = makeCanvas(512, 150);
-    const ctx = shapeCanvas.getContext('2d')!;
-    ctx.clearRect(0, 0, 512, 150);
-    ctx.fillStyle = '#f8fafc';
-    ctx.font = '700 44px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(`[ ${node.shape} ]`, 256, 42, 490);
-    ctx.fillStyle = 'rgba(125,211,252,0.95)';
-    ctx.font = '500 26px ui-monospace, SFMono-Regular, Menlo, monospace';
-    const formulaLine = node.formula ?? '';
-    ctx.fillText(formulaLine, 256, 104, 490);
-    const shapeTexture = new THREE.CanvasTexture(shapeCanvas);
-    shapeTexture.colorSpace = THREE.SRGBColorSpace;
-    const shapeMat = new THREE.SpriteMaterial({ map: shapeTexture, transparent: true, depthWrite: false });
-    const shapeSprite = new THREE.Sprite(shapeMat);
-    shapeSprite.scale.set(4.1, 1.08, 1);
-    shapeSprite.position.set(0, -NODE_H / 2 - 0.68, 0.1);
+    const shapeLines: SpriteLine[] = [{ text: `[ ${node.shape} ]`, px: 46, mono: true, weight: 700, color: '#f8fafc' }];
+    if (node.formula) shapeLines.push({ text: node.formula, px: 26, mono: true, weight: 500, color: 'rgba(125,211,252,0.95)' });
+    const shape = makeMultiLineSprite(shapeLines, { size: 0.82, maxWidthPx: 460, padX: 10, padY: 6 });
+    const shapeSprite = shape.sprite;
+    const shapeMat = shapeSprite.material as THREE.SpriteMaterial;
+    shapeSprite.position.set(0, 0, 0.1);
+    anchorTextSprite(shapeSprite, -NODE_H / 2, 0.22, -1);
     group.add(shapeSprite);
 
     // 高亮环（active / selected）
@@ -490,16 +665,11 @@ export class LayerGraph {
 
       let labelMat: THREE.SpriteMaterial | undefined;
       if (edge.label) {
-        const canvas = makeCanvas(256, 80);
-        drawText(canvas, edge.label, { color: '#fde68a', bg: 'rgba(64,42,4,0.85)', border: 'rgba(251,191,36,0.8)', font: '700 34px ui-sans-serif, system-ui, sans-serif', radius: 26 });
-        const tex = new THREE.CanvasTexture(canvas);
-        tex.colorSpace = THREE.SRGBColorSpace;
-        labelMat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false });
-        const sprite = new THREE.Sprite(labelMat);
-        sprite.scale.set(1.65, 0.52, 1);
+        const lbl = makeTextSprite(edge.label, { color: '#fde68a', bg: 'rgba(64,42,4,0.85)', border: 'rgba(251,191,36,0.8)', size: 0.7, maxWidthPx: 280, radius: 26 });
+        labelMat = lbl.sprite.material as THREE.SpriteMaterial;
         const lp = curve.getPoint(0.5);
-        sprite.position.set(lp.x, lp.y + 0.5, 0.4);
-        this.group.add(sprite);
+        lbl.sprite.position.set(lp.x, lp.y + 0.5, 0.4);
+        this.group.add(lbl.sprite);
       }
       this.edges.push({ spec: edge, stepIndex, curve, mat, arrowMat, particles: [], particleMats: [], labelMat, particlesVisible: false });
       return;
